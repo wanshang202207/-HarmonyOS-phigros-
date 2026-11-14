@@ -42,8 +42,11 @@ git diff upstream-1.0.6..main
 ```bash
 git clone https://github.com/sxyzc233/Phigros_HarmonyOS_adapter.git clean
 cd clean
-git am /path/to/patches/0001-game-assistant.patch
+git apply /path/to/patches/0001-game-assistant.patch
+git add -A && git commit -m "apply fork changes"
 ```
+
+补丁是 `git diff` 格式（不是 mailbox 格式），所以用 `git apply` 而不是 `git am`；它已排除 `patches/` 自身，不含递归引用。
 
 ## 同步上游后续更新
 
@@ -55,7 +58,7 @@ git merge upstream/main     # 冲突通常只出现在 ProbePage / ProbeAbility 
 ## 重新生成补丁
 
 ```bash
-git diff upstream-1.0.6..main > patches/0001-game-assistant.patch
+git diff upstream-1.0.6..main -- . ':(exclude)patches' > patches/0001-game-assistant.patch
 ```
 
 ---
