@@ -29,3 +29,10 @@ entry/src/main/resources/rawfile/
 
 .hvigor-user/
 
+# DevEco 26 keeps the auto-generated signing material in a project-local folder; it holds
+# certificate paths and the encrypted store/key passwords, so it must never be published.
+**/.sign/
+# IDE-generated C/C++ helper files
+**/.clangd
+**/.clang-tidy
+

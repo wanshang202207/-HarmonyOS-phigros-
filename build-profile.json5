@@ -4,6 +4,7 @@
     "products": [
       {
         "name": "default",
+        "signingConfig": "default",
         "buildOption": {
           "strictMode": {
             "useNormalizedOHMUrl": true,
@@ -11,7 +12,6 @@
           }
         },
         "targetSdkVersion": "6.1.1(24)",
-        "compileSdkVersion": "26.0.0",
         "runtimeOS": "HarmonyOS",
         "compatibleSdkVersion": "6.1.1(24)"
       }

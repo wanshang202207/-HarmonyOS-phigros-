@@ -21,10 +21,36 @@ import { backupBeforeSyncFix } from './SyncRecoveryBackup';
 export default class ProbeAbility extends UIAbility {
   private pageUri: string = 'pages/ProbePage';
   private networkTimer: number = -1;
+  private mainWindow?: window.Window;
   private crashDiagnostics: ReaCrashDiagnostics = new ReaCrashDiagnostics();
 
+  /**
+   * Game mode window policy: immersive full screen, system bars hidden, screen kept awake and the
+   * ability pinned to landscape. Applied at stage creation and re-applied on every foreground pass,
+   * because resuming from background can bring the status/navigation bars back.
+   */
+  private async applyGameWindow(mainWindow: window.Window): Promise<void> {
+    try {
+      await mainWindow.setWindowLayoutFullScreen(true);
+      await mainWindow.setWindowSystemBarEnable([]);
+      await mainWindow.setWindowKeepScreenOn(true);
+      await mainWindow.setPreferredOrientation(window.Orientation.LANDSCAPE);
+      hilog.info(0x0000, 'TransProbe', 'GAME_WINDOW immersive landscape keep-awake');
+    } catch (error) {
+      hilog.warn(0x0000, 'TransProbe', 'GAME_WINDOW failed %{public}s', JSON.stringify(error));
+    }
+  }
+
   private refreshNetwork(): void {
-    try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
+    try {
+      // Refresh-rate lock: the assistant can pin the rate the ENGINE is told about, which is what
+      // Unity reports through Display.getRefreshRate() and what many games use as their FPS ceiling.
+      // HarmonyOS offers no public API to change the panel's actual refresh rate, so the real value
+      // is still read every tick and reported when no lock is set.
+      const lock: number = AppStorage.get<number>('reaRefreshLock') ?? 0;
+      const actual: number = display.getDefaultDisplaySync().refreshRate;
+      probe.setDisplayRefreshRate(lock > 0 ? lock : actual);
+    } catch (_) { }
     try {
       const net = connection.getDefaultNetSync();
       let type: number = 0;
@@ -44,7 +70,14 @@ export default class ProbeAbility extends UIAbility {
     }
   }
 
-  onForeground(): void { probe.setAppForeground(true); this.refreshNetwork(); }
+  onForeground(): void {
+    probe.setAppForeground(true); this.refreshNetwork();
+    // Game mode: the system may restore the bars while we were in background; re-assert every time.
+    if (this.mainWindow) {
+      this.applyGameWindow(this.mainWindow)
+        .then((): void => { hilog.info(0x0000, 'TransProbe', 'GAME_WINDOW_REAPPLIED foreground'); });
+    }
+  }
   onBackground(): void { probe.setAppForeground(false); }
   onDestroy(): void { probe.setAppForeground(false); if (this.networkTimer >= 0) clearInterval(this.networkTimer); }
 
@@ -149,10 +182,8 @@ export default class ProbeAbility extends UIAbility {
       });
     };
     windowStage.getMainWindow().then(async (mainWindow: window.Window) => {
-      await mainWindow.setWindowLayoutFullScreen(true);
-      await mainWindow.setWindowSystemBarEnable([]);
-      await mainWindow.setWindowKeepScreenOn(true);
-      hilog.info(0x0000, 'TransProbe', 'PROBE_WINDOW_KEEP_AWAKE enabled; fullscreen');
+      this.mainWindow = mainWindow;
+      await this.applyGameWindow(mainWindow);
       loadPage();
     }).catch((error: Error) => {
       hilog.warn(0x0000, 'TransProbe', 'WINDOW_SETUP failed %{public}s', JSON.stringify(error));
