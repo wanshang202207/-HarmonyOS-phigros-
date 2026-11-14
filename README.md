@@ -67,3 +67,16 @@
 ## 许可证
 
 兼容层源码采用 [MIT](LICENSE)。第三方游戏、引擎、SDK 与素材不在该许可范围内，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 本仓库的附加内容
+
+这是在上游 1.0.6 基础上fork 并做了以下增补，改动集中在提交 `6bc98d7`：
+
+- **游戏内助手面板**（`entry/src/main/ets/pages/GameAssistant.ets`）：仿系统宫格样式的浮层，提供锁刷新率（跟随系统 / 120 / 60 Hz，上报给引擎并如实显示系统实际值）、防误触（吞掉返回手势）、截屏（存应用沙箱）、亮度锁定、重新应用沉浸式、退出确认。**只从上右角的悬浮把手呼出**，没有边缘滑动与双指长按，因此系统的识屏、指关节截屏、录屏手势不受影响。
+- **游戏模式窗口策略**（`ProbeAbility`）：沉浸式全屏、隐藏系统栏、常亮、锁横屏，并在每次回到前台时重新应用。
+- 不再固定 `compileSdkVersion`，改用当前 DevEco Studio 内置的 SDK 编译。
+- `.gitignore` 增加 `.sign/`（DevEco 26 的签名材料，含证书路径与加密密码）与 IDE 的 C/C++ 辅助文件。
+
+### 预编译产物与签名说明
+
+[Releases](https://github.com/wanshang202207/-HarmonyOS-phigros-/releases) 里的 HAP 用于快速冒烟测试，**使用维护者自己的 AGC 调试证书签名，profile 只登记了维护者的测试平板**，装到其它设备会校验失败；调试证书也会过期。正式使用请按上面的“构建”一节自行构建，并用你自己的证书签名。分发包内不含任何游戏资源，首次启动仍需导入你自己持有的 Phigros 4.0.1.2 Android APK。
