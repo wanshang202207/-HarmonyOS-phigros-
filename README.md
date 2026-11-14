@@ -77,6 +77,6 @@
 - 不再固定 `compileSdkVersion`，改用当前 DevEco Studio 内置的 SDK 编译。
 - `.gitignore` 增加 `.sign/`（DevEco 26 的签名材料，含证书路径与加密密码）与 IDE 的 C/C++ 辅助文件。
 
-### 预编译产物与签名说明
+### 不提供预编译包
 
-[Releases](https://github.com/wanshang202207/-HarmonyOS-phigros-/releases) 里的 HAP 用于快速冒烟测试，**使用维护者自己的 AGC 调试证书签名，profile 只登记了维护者的测试平板**，装到其它设备会校验失败；调试证书也会过期。正式使用请按上面的“构建”一节自行构建，并用你自己的证书签名。分发包内不含任何游戏资源，首次启动仍需导入你自己持有的 Phigros 4.0.1.2 Android APK。
+本仓库不发布 HAP。按 `tools/prepare_game.py` 构建出的包会把约 858 MB 游戏内容（4 个游戏原生库 + 763 个启动资源）打进 HAP，而适配层代码只有约 8 MB —— 公开发布等同于分发修改版游戏客户端；而且预编译包只能用构建者的调试证书签名，签名 profile 里会**明文**包含设备 UDID 与 developer-id。请按上面的“构建”一节自行构建，并用你自己的 AGC 证书签名。首次启动仍需导入你自己持有的 Phigros 4.0.1.2 Android APK。
