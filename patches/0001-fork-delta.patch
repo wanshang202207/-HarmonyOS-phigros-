@@ -13,6 +13,21 @@ index 94b37ed..03d1bb4 100644
 +**/.clangd
 +**/.clang-tidy
 +
+diff --git a/AppScope/app.json5 b/AppScope/app.json5
+index 007f3be..617d99b 100644
+--- a/AppScope/app.json5
++++ b/AppScope/app.json5
+@@ -1,8 +1,8 @@
+ {
+   "app": {
+-    "bundleName": "com.pgrhmos.transcode.demo",
++    "bundleName": "com.rea.message.demo",
+     "vendor": "REA Coursework",
+-    "versionCode": 162,
++    "versionCode": 10000162,
+     "versionName": "4.1.0.1",
+     "icon": "$media:app_icon",
+     "label": "$string:app_name",
 diff --git a/LICENSE b/LICENSE
 index 45fd5c9..3e8b38a 100644
 --- a/LICENSE
@@ -25,27 +40,6 @@ index 45fd5c9..3e8b38a 100644
  
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
-diff --git a/README.md b/README.md
-index 34805cc..82ada2e 100644
---- a/README.md
-+++ b/README.md
-@@ -67,3 +67,16 @@
- ## 许可证
- 
- 兼容层源码采用 [MIT](LICENSE)。第三方游戏、引擎、SDK 与素材不在该许可范围内，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-+
-+## 本仓库的附加内容
-+
-+这是在上游 1.0.6 基础上fork 并做了以下增补，改动集中在提交 `6bc98d7`：
-+
-+- **游戏内助手面板**（`entry/src/main/ets/pages/GameAssistant.ets`）：仿系统宫格样式的浮层，提供锁刷新率（跟随系统 / 120 / 60 Hz，上报给引擎并如实显示系统实际值）、防误触（吞掉返回手势）、截屏（存应用沙箱）、亮度锁定、重新应用沉浸式、退出确认。**只从上右角的悬浮把手呼出**，没有边缘滑动与双指长按，因此系统的识屏、指关节截屏、录屏手势不受影响。
-+- **游戏模式窗口策略**（`ProbeAbility`）：沉浸式全屏、隐藏系统栏、常亮、锁横屏，并在每次回到前台时重新应用。
-+- 不再固定 `compileSdkVersion`，改用当前 DevEco Studio 内置的 SDK 编译。
-+- `.gitignore` 增加 `.sign/`（DevEco 26 的签名材料，含证书路径与加密密码）与 IDE 的 C/C++ 辅助文件。
-+
-+### 不提供预编译包
-+
-+本仓库不发布 HAP。按 `tools/prepare_game.py` 构建出的包会把约 858 MB 游戏内容（4 个游戏原生库 + 763 个启动资源）打进 HAP，而适配层代码只有约 8 MB —— 公开发布等同于分发修改版游戏客户端；而且预编译包只能用构建者的调试证书签名，签名 profile 里会**明文**包含设备 UDID 与 developer-id。请按上面的“构建”一节自行构建，并用你自己的 AGC 证书签名。首次启动仍需导入你自己持有的 Phigros 4.0.1.2 Android APK。
 diff --git a/build-profile.json5 b/build-profile.json5
 index b3dc422..dc5dde3 100644
 --- a/build-profile.json5
@@ -73,101 +67,29 @@ index b3dc422..dc5dde3 100644
 -}
 \ No newline at end of file
 +}
-diff --git a/docs/FORK_CHANGES.md b/docs/FORK_CHANGES.md
-new file mode 100644
-index 0000000..d00ad9b
---- /dev/null
-+++ b/docs/FORK_CHANGES.md
-@@ -0,0 +1,69 @@
-+# 相对上游的改动清单
-+
-+本仓库是 [sxyzc233/Phigros_HarmonyOS_adapter](https://github.com/sxyzc233/Phigros_HarmonyOS_adapter) 的 fork。
-+**上游代码保持原样**，本仓库只在必要处做了最小改动；下面把「上游的」和「本仓库的」划清楚。
-+
-+## 三个参照点
-+
-+| 参照 | 含义 |
-+| --- | --- |
-+| tag `upstream-1.0.6`（提交 `835e5fc`） | 上游 1.0.6 的原始状态，一行没改 |
-+| `main` | 上游 + 本仓库的全部改动 |
-+| `patches/0001-game-assistant.patch` | 把本仓库改动**原样打到干净上游**上的补丁 |
-+
-+想看「我的程序到底改了什么」，一条命令：
-+
-+```bash
-+git diff upstream-1.0.6..main
-+```
-+
-+## 新增文件（本仓库自己的代码）
-+
-+| 文件 | 作用 |
-+| --- | --- |
-+| `entry/src/main/ets/pages/GameAssistant.ets` | 游戏内助手面板：仿系统宫格的工具层，含锁刷新率、防误触、截屏、亮度、重新应用沉浸式、退出确认。只从上右角把手呼出，不使用任何手势 |
-+
-+## 修改的上游文件（都是最小改动）
-+
-+| 文件 | 改动 | 规模 |
-+| --- | --- | --- |
-+| `entry/src/main/module.json5` | `orientation` 由 `auto_rotation_landscape` 改为 `landscape`，锁死横屏 | 1 行 |
-+| `build-profile.json5` | 去掉写死的 `compileSdkVersion`（改用 IDE 内置 SDK）；product 加 `signingConfig` 引用 | 2 行 |
-+| `entry/src/main/ets/probe/ProbeAbility.ets` | 新增 `applyGameWindow()`（沉浸式 / 隐藏系统栏 / 常亮 / 锁横屏），`onForeground()` 里重应用；`refreshNetwork()` 支持刷新率锁定 | +43 行 |
-+| `entry/src/main/ets/pages/ProbePage.ets` | 助手的状态与动作、右上角把手、`onBackPress` 防误触、`expandSafeArea` | +199 行 |
-+| `.gitignore` | 忽略 `.sign/`（DevEco 26 的签名材料）、`.clangd`、`.clang-tidy` | +7 行 |
-+| `LICENSE` | 保留上游版权行，追加本仓库署名（MIT 要求保留原声明） | +1 行 |
-+| `README.md` | 增加「本仓库的附加内容」与「不提供预编译包」两节 | +13 行 |
-+
-+**刻意没动的部分**：`tools/`（`prepare_game.py`、`bootstrap-files.json`）、`entry/src/main/cpp/` 全部原生代码、`hvigor/`、`build.ps1`、`AppScope/` —— 这些是上游的工作，本仓库一行未改。
-+
-+## 把本仓库的改动应用到干净的上游
-+
-+```bash
-+git clone https://github.com/sxyzc233/Phigros_HarmonyOS_adapter.git clean
-+cd clean
-+git am /path/to/patches/0001-game-assistant.patch
-+```
-+
-+## 同步上游后续更新
-+
-+```bash
-+git fetch upstream
-+git merge upstream/main     # 冲突通常只出现在 ProbePage / ProbeAbility 两处
-+```
-+
-+## 重新生成补丁
-+
-+```bash
-+git diff upstream-1.0.6..main > patches/0001-game-assistant.patch
-+```
-+
-+---
-+
-+## English summary
-+
-+This repository is a fork of the upstream adapter. **Upstream files are kept as they are**; the fork only adds one new file
-+(`GameAssistant.ets`, the in-game assistant panel) plus minimal edits to four source files, the build manifest, `.gitignore`,
-+`LICENSE` and `README.md`. The tag `upstream-1.0.6` marks the untouched upstream state, `git diff upstream-1.0.6..main`
-+is exactly "what this fork adds", and `patches/0001-game-assistant.patch` applies those changes onto a pristine upstream
-+checkout. Native code under `entry/src/main/cpp/`, `tools/`, `hvigor/` and `build.ps1` are untouched.
 diff --git a/entry/src/main/ets/pages/GameAssistant.ets b/entry/src/main/ets/pages/GameAssistant.ets
 new file mode 100644
-index 0000000..1c14ac8
+index 0000000..66db157
 --- /dev/null
 +++ b/entry/src/main/ets/pages/GameAssistant.ets
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,148 @@
 +/**
-+ * In-game assistant panel (system-style layout).
++ * In-game assistant panel for this fork (system-style grid).
 + *
-+ * Deliberately gesture-free: the only way in is the floating handle in the TOP-RIGHT corner.
-+ * No edge swipe, no two-finger hold — those collide with the system's own two-finger
-+ * screen recognition (识屏) and knuckle / screen-record gestures, which must keep reaching
-+ * the system untouched.
++ * Opens **only** from a small handle in the top-right corner: no edge swipe and no two-finger hold,
++ * so the system's own gestures (screen recognition, knuckle screenshot / screen record) and the
++ * upstream sheet's double-back shortcut keep working untouched.
++ *
++ * The refresh tile drives the real frame-rate request upstream added for the XComponent
++ * (OH_NativeXComponent_SetExpectedFrameRateRange), so it changes what the panel actually runs at,
++ * not just what the engine is told.
 + */
 +export interface AssistantActions {
 +  close: () => void;
 +  reapplyWindow: () => void;
 +  screenshot: () => void;
 +  quit: () => void;
-+  cycleRefresh: () => void;
++  cycleFrameRate: () => void;
 +  cycleBrightness: () => void;
 +}
 +
@@ -176,7 +98,7 @@ index 0000000..1c14ac8
 +  reapplyWindow: (): void => { },
 +  screenshot: (): void => { },
 +  quit: (): void => { },
-+  cycleRefresh: (): void => { },
++  cycleFrameRate: (): void => { },
 +  cycleBrightness: (): void => { }
 +};
 +
@@ -188,8 +110,7 @@ index 0000000..1c14ac8
 +@Component
 +export struct GameAssistant {
 +  @Link gameMode: boolean;
-+  @Link backGuard: boolean;
-+  @Link lockRefresh: number;
++  @Link frameHz: number;
 +  @Link panelBrightness: number;
 +  @Link status: string;
 +  @Prop actualRefresh: number;
@@ -219,7 +140,7 @@ index 0000000..1c14ac8
 +      Column({ space: 14 }) {
 +        Row({ space: 10 }) {
 +          Text('游戏助手').fontSize(21).fontColor(Color.White).fontWeight(FontWeight.Medium)
-+          Text('Phigros · 4.0.1.2').fontSize(11).fontColor('#7D8A9C')
++          Text('Phigros · 4.1.0.1').fontSize(11).fontColor('#7D8A9C')
 +          Blank()
 +          Text(this.actualRefresh > 0 ? this.actualRefresh.toFixed(0) + ' Hz' : '— Hz')
 +            .fontSize(12).fontColor(VALUE)
@@ -231,21 +152,13 @@ index 0000000..1c14ac8
 +
 +        Row({ space: 34 }) {
 +          Column({ space: 6 }) {
-+            Text('⟳').fontSize(19).fontColor(this.lockRefresh > 0 ? '#0B1220' : '#E8EFF9')
++            Text('⟳').fontSize(19).fontColor(this.frameHz > 0 ? '#0B1220' : '#E8EFF9')
 +              .textAlign(TextAlign.Center).width(46).height(46).borderRadius(23)
-+              .backgroundColor(this.lockRefresh > 0 ? TILE_ON : TILE_BG)
-+            Text('锁刷新率').fontSize(12).fontColor(LABEL)
-+            Text(this.lockRefresh > 0 ? '锁定 ' + this.lockRefresh + ' Hz' : '跟随系统')
++              .backgroundColor(this.frameHz > 0 ? TILE_ON : TILE_BG)
++            Text('帧率').fontSize(12).fontColor(LABEL)
++            Text(this.frameHz > 0 ? '请求 ' + this.frameHz + ' Hz' : '跟随系统')
 +              .fontSize(10).fontColor(VALUE)
-+          }.onClick(() => this.actions.cycleRefresh())
-+
-+          Column({ space: 6 }) {
-+            Text('✋').fontSize(19).fontColor(this.backGuard ? '#0B1220' : '#E8EFF9')
-+              .textAlign(TextAlign.Center).width(46).height(46).borderRadius(23)
-+              .backgroundColor(this.backGuard ? TILE_ON : TILE_BG)
-+            Text('防误触').fontSize(12).fontColor(LABEL)
-+            Text(this.backGuard ? '已屏蔽返回手势' : '已放行').fontSize(10).fontColor(VALUE)
-+          }.onClick(() => { this.backGuard = !this.backGuard; })
++          }.onClick(() => this.actions.cycleFrameRate())
 +
 +          Column({ space: 6 }) {
 +            Text('◉').fontSize(19).fontColor('#E8EFF9')
@@ -299,8 +212,8 @@ index 0000000..1c14ac8
 +        }
 +      }
 +      .padding(20)
-+      .width('76%')
-+      .constraintSize({ maxWidth: 940 })
++      .width('70%')
++      .constraintSize({ maxWidth: 900 })
 +      .backgroundColor('#F2151B25')
 +      .borderRadius(18)
 +    }
@@ -309,17 +222,18 @@ index 0000000..1c14ac8
 +  }
 +}
 diff --git a/entry/src/main/ets/pages/ProbePage.ets b/entry/src/main/ets/pages/ProbePage.ets
-index b47bd78..6f05838 100644
+index 006f80b..e31f602 100644
 --- a/entry/src/main/ets/pages/ProbePage.ets
 +++ b/entry/src/main/ets/pages/ProbePage.ets
-@@ -4,9 +4,13 @@ import { TapSdkBridge, SdkCall } from '../probe/TapSdkBridge';
+@@ -4,9 +4,14 @@ import { TapSdkBridge, SdkCall } from '../probe/TapSdkBridge';
  import { TapAuthFlow, TapAuthView } from '../probe/TapAuthFlow';
  import { TapLoginFlow } from '../probe/TapLoginFlow';
- import { common } from '@kit.AbilityKit';
+ import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 -import { picker } from '@kit.CoreFileKit';
 +import { picker, fileIo } from '@kit.CoreFileKit';
- import { originalApkReady, existingApkCompatible, importOriginalApk } from '../probe/OriginalApk';
+ import { originalApkReady, existingApkCompatible, importOriginalApk, downloadOriginalApk } from '../probe/OriginalApk';
  import { APK_PROFILE_ID } from '../probe/ApkProfile';
++// Fork addition: in-game assistant overlay (see pages/GameAssistant.ets).
 +import { GameAssistant, AssistantActions, EMPTY_ASSISTANT_ACTIONS } from './GameAssistant';
 +import window from '@ohos.window';
 +import display from '@ohos.display';
@@ -327,40 +241,35 @@ index b47bd78..6f05838 100644
  
  /*
   * The documented way to learn a surface id is to override the controller's lifecycle methods.
-@@ -69,7 +73,7 @@ struct ProbePage {
+@@ -126,7 +131,9 @@ struct ProbePage {
    @State unityReport: string = '';
    @State surfaceState: string = 'waiting for surface';
    private controller: ReaSurfaceController = new ReaSurfaceController();
 -  private started: boolean = false;
++  // Fork addition: must be @State, otherwise the assistant handle below never re-renders when the
++  // engine starts (it is read inside an if() in build()).
 +  @State started: boolean = false;
    private keyboardTimer: number = -1;
    private keyboardRevision: number = 0;
    private exitInProgress: boolean = false;
-@@ -138,8 +142,13 @@ struct ProbePage {
+@@ -261,6 +268,9 @@ struct ProbePage {
    }
  
    onBackPress(): boolean {
++    // Fork addition: the assistant panel swallows back and just closes itself. Everything below is
++    // upstream's rule that a stray back press never drops the player out of the game.
 +    if (this.assistantVisible) { this.closeAssistant(); return true; }
      if (this.nativeDialogVisible) return true;
      if (this.keyboardVisible) { this.replyKeyboard(2); return true; }
-+    // Game mode: once the engine is running, swallow the back gesture. In landscape the system
-+    // back swipe sits right where chart notes are tapped, and an accidental exit loses the run.
-+    // Exiting is still possible through the game's own quit request, which this page honours.
-+    if (this.started && this.backGuardOn) return true;
-     return false;
-   }
-   private surfaceBound: boolean = false;
-@@ -157,8 +166,35 @@ struct ProbePage {
-   @State importStatus: string = '首次使用需要导入 Phigros ' + APK_PROFILE_ID + ' Android 原包。';
-   @State importFailed: boolean = false;
+     // A back press while the sheet is up is a programmatic close (no gesture in flight), so the page
+@@ -381,6 +391,16 @@ struct ProbePage {
+   @State showApkLink: boolean = false;
+   @State apkLink: string = '';
  
-+  // ---- game assistant (in-game overlay) ----
-+  // No gesture opens this panel on purpose: edge swipes / two-finger holds belong to the system
-+  // (back gesture, 识屏, knuckle screenshot & screen record). Only the top-right handle does.
++  // ---- in-game assistant (fork addition) ----
 +  @State assistantVisible: boolean = false;
 +  @State gameModeOn: boolean = true;
-+  @State backGuardOn: boolean = true;
-+  @State lockRefresh: number = 0;
++  @State frameHz: number = 0;
 +  @State panelBrightness: number = 0.8;
 +  @State refreshRate: number = 0;
 +  @State assistantStatus: string = '';
@@ -368,9 +277,13 @@ index b47bd78..6f05838 100644
 +  private refreshTimer: number = -1;
 +
    aboutToAppear(): void {
+     /*
+      * Temporary: the trace has to be on before the engine seizes up, and the sheet cannot be opened
+@@ -395,6 +415,19 @@ struct ProbePage {
+     this.applyTouchOptions();
+     if (this.optHighRate) this.requestHighFrameRate();
      this.keyboardTimer = setInterval(() => this.pollKeyboard(), 32);
-+    // Live refresh-rate readout for the panel. The lock itself is applied in ProbeAbility's
-+    // 2 s network tick, which reports either the real rate or the locked one to the engine.
++    // Fork addition: live refresh-rate readout for the assistant panel.
 +    this.refreshTimer = setInterval(() => {
 +      try { this.refreshRate = display.getDefaultDisplaySync().refreshRate; } catch (_) { }
 +    }, 2000);
@@ -380,22 +293,25 @@ index b47bd78..6f05838 100644
 +      reapplyWindow: (): void => this.reapplyImmersive(),
 +      screenshot: (): void => this.takeScreenshot(),
 +      quit: (): void => this.quitGame(),
-+      cycleRefresh: (): void => this.cycleRefreshLock(),
++      cycleFrameRate: (): void => this.cycleFrameRate(),
 +      cycleBrightness: (): void => this.cycleBrightness()
 +    };
      this.resourcesReady = originalApkReady();
      if (!this.resourcesReady) {
        this.importBusy = true;
-@@ -253,11 +289,129 @@ struct ProbePage {
-       const result: string = probe.traced();
-       this.unityReport = result.includes('PREFS_DISK_SELFTEST FAIL') || result.includes('JNI_PREFERENCES_CONTRACT FAIL') ?
-         '兼容性检查未通过：保存层检查失败，已停止启动游戏，防止进度丢失。' : result;
-+      hilog.info(0x0000, 'TransProbe', 'GAME_MODE engine started; back gesture suppressed until exit request');
-     } catch (error) {
-       this.unityReport = 'unity threw: ' + JSON.stringify(error);
-     }
+@@ -429,6 +462,7 @@ struct ProbePage {
+ 
+   aboutToDisappear(): void {
+     if (this.keyboardTimer >= 0) clearInterval(this.keyboardTimer);
++    if (this.refreshTimer >= 0) clearInterval(this.refreshTimer);
+     this.nativeDialogController?.close();
+     if (this.keyboardVisible) this.replyKeyboard(2);
+     this.sdk.stop(); this.auth.stop(); this.account.stop();
+@@ -1082,6 +1116,121 @@ struct ProbePage {
+     .edgeEffect(EdgeEffect.Spring)
    }
  
++  // ======================= fork addition: in-game assistant =======================
 +  private async currentWindow(): Promise<window.Window | undefined> {
 +    try {
 +      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -422,7 +338,6 @@ index b47bd78..6f05838 100644
 +    hilog.info(0x0000, 'TransProbe', 'ASSISTANT closed');
 +  }
 +
-+  /** Re-assert the immersive window policy, and honour the game-mode switch for keep-awake. */
 +  private reapplyImmersive(): void {
 +    this.currentWindow().then(async (mainWindow: window.Window | undefined) => {
 +      if (!mainWindow) { this.assistantStatus = '拿不到窗口，无法重新应用'; return; }
@@ -446,7 +361,6 @@ index b47bd78..6f05838 100644
 +      try {
 +        await mainWindow.setWindowBrightness(value);
 +        this.assistantStatus = '亮度锁定 ' + Math.round(value * 100) + '%';
-+        hilog.info(0x0000, 'TransProbe', 'ASSISTANT brightness %{public}d', Math.round(value * 100));
 +      } catch (error) {
 +        this.assistantStatus = '设置亮度失败';
 +        hilog.warn(0x0000, 'TransProbe', 'ASSISTANT_BRIGHTNESS failed %{public}s', JSON.stringify(error));
@@ -454,7 +368,7 @@ index b47bd78..6f05838 100644
 +    });
 +  }
 +
-+  /** Snapshot our own window and keep the PNG in the app sandbox (no extra permissions needed). */
++  /** Snapshot our own window into the app sandbox — no extra permission needed. */
 +  private takeScreenshot(): void {
 +    this.currentWindow().then(async (mainWindow: window.Window | undefined) => {
 +      if (!mainWindow) { this.assistantStatus = '拿不到窗口，无法截图'; return; }
@@ -485,22 +399,21 @@ index b47bd78..6f05838 100644
 +    } catch (_) { }
 +  }
 +
-+  /**
-+   * Refresh-rate lock. HarmonyOS exposes no public API to change the display refresh rate, so the
-+   * lock works on the value the engine is told about (Unity's Display.getRefreshRate(), which many
-+   * games use as their frame-rate ceiling) and keeps the panel's readout honest by showing the real
-+   * rate next to the locked one. Cycle: 跟随系统 → 120 → 60 → 跟随系统.
-+   */
-+  private cycleRefreshLock(): void {
-+    const levels: number[] = [0, 120, 60];
-+    const next: number = levels[(levels.indexOf(this.lockRefresh) + 1) % levels.length];
-+    this.lockRefresh = next;
-+    AppStorage.setOrCreate<number>('reaRefreshLock', next);
-+    try { probe.setDisplayRefreshRate(next > 0 ? next : this.refreshRate); } catch (_) { }
-+    this.assistantStatus = next > 0
-+      ? '已向引擎上报 ' + next + ' Hz（系统实际 ' + this.refreshRate.toFixed(0) + ' Hz，刷新率档位仍由系统"高"保证）'
-+      : '刷新率跟随系统（当前 ' + this.refreshRate.toFixed(0) + ' Hz）';
-+    hilog.info(0x0000, 'TransProbe', 'ASSISTANT refresh lock %{public}d', next);
++  /** Real display-rate request through the XComponent (upstream's OH_NativeXComponent call). */
++  private cycleFrameRate(): void {
++    const levels: number[] = [144, 120, 90, 60];
++    const next: number = levels[(levels.indexOf(this.frameHz) + 1) % levels.length];
++    this.frameHz = next;
++    let result: number = -1;
++    try {
++      result = probe.requestFrameRate(next) as number;
++    } catch (error) {
++      this.assistantStatus = '帧率请求失败';
++      hilog.warn(0x0000, 'TransProbe', 'ASSISTANT_FRAMERATE failed %{public}s', JSON.stringify(error));
++      return;
++    }
++    this.assistantStatus = '已请求 ' + next + ' Hz（' + (result === 0 ? '已生效' : result === -2 ? '稍后生效' : '结果 ' + result) + '）';
++    hilog.info(0x0000, 'TransProbe', 'ASSISTANT framerate hz=%{public}d result=%{public}d', next, result);
 +  }
 +
 +  private cycleBrightness(): void {
@@ -513,16 +426,18 @@ index b47bd78..6f05838 100644
 +    this.applyBrightness(next);
 +  }
 +
-   private routeTouch(event: TouchEvent): void {
-     if (probe.nativeTouchAvailable()) return;
-     const action: number = event.type === TouchType.Down ? 0 : event.type === TouchType.Up ? 1 :
-@@ -284,6 +438,33 @@ struct ProbePage {
+   build() {
+     Stack() {
+       // The engine renders into this surface. Its id reaches the native layer first, because
+@@ -1099,6 +1248,32 @@ struct ProbePage {
          })
          .onTouch((event: TouchEvent) => this.routeTouch(event))
  
-+      // Game assistant entry point: a single handle in the TOP-RIGHT corner. No gesture layer on
-+      // purpose — edge swipes, two-finger holds and knuckles must all reach the system untouched
-+      // (back gesture, 识屏, knuckle screenshot / screen record).
++      /*
++       * Fork addition: the assistant handle, top-right. The row spans the screen so the handle can
++       * be aligned to the corner, and HitTestMode.Transparent is essential — without it the empty
++       * area would swallow every tap and the game would look frozen.
++       */
 +      if (!this.assistantVisible && this.started) {
 +        Row() {
 +          Text('≡')
@@ -541,24 +456,22 @@ index b47bd78..6f05838 100644
 +        .padding({ right: 6, top: 6 })
 +        .justifyContent(FlexAlign.End)
 +        .alignItems(VerticalAlign.Top)
-+        // The row spans the whole screen so the handle can sit in the corner; without this the
-+        // empty area would eat every tap and the game would look frozen. Transparent lets touches
-+        // fall through to the engine surface while the handle itself still receives its click.
 +        .hitTestBehavior(HitTestMode.Transparent)
 +      }
 +
-       if (this.keyboardVisible) {
-         Column({ space: 10 }) {
-           TextInput({ text: this.keyboardText, placeholder: this.keyboardHint, controller: this.keyboardController })
-@@ -331,8 +512,22 @@ struct ProbePage {
-             .fontColor('#A9B2C0').fontSize(12).textAlign(TextAlign.Center)
-         }.padding(24).backgroundColor('#F0151B25').width('60%').constraintSize({ maxWidth: 640 }).borderRadius(12)
+       /*
+        * Debug readout. Wrapped in a full-size transparent stack so it cannot influence the layout
+        * of the page or the surface: only a 100%x100% container is added, and the badge sits in its
+@@ -1198,6 +1373,18 @@ struct ProbePage {
+           Button('重新选择 APK').onClick(() => { this.chooseOriginalApk(); })
+         }.padding(24).width('72%').constraintSize({ maxWidth: 640 })
        }
++
++      // Fork addition: the assistant itself, above every other overlay.
 +      if (this.assistantVisible) {
 +        GameAssistant({
 +          gameMode: $gameModeOn,
-+          backGuard: $backGuardOn,
-+          lockRefresh: $lockRefresh,
++          frameHz: $frameHz,
 +          panelBrightness: $panelBrightness,
 +          status: $assistantStatus,
 +          actualRefresh: this.refreshRate,
@@ -568,92 +481,111 @@ index b47bd78..6f05838 100644
      }
      .width('100%')
      .height('100%')
-+    // Game mode: let the engine surface reach into the safe area instead of being inset by it.
-+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM,
-+      SafeAreaEdge.START, SafeAreaEdge.END])
-   }
- }
 diff --git a/entry/src/main/ets/probe/ProbeAbility.ets b/entry/src/main/ets/probe/ProbeAbility.ets
-index fcdf897..e9935d1 100644
+index c5adea0..77cfb31 100644
 --- a/entry/src/main/ets/probe/ProbeAbility.ets
 +++ b/entry/src/main/ets/probe/ProbeAbility.ets
-@@ -21,10 +21,36 @@ import { backupBeforeSyncFix } from './SyncRecoveryBackup';
+@@ -21,9 +21,13 @@ import { backupBeforeSyncFix } from './SyncRecoveryBackup';
  export default class ProbeAbility extends UIAbility {
    private pageUri: string = 'pages/ProbePage';
    private networkTimer: number = -1;
++  /** Fork addition: kept so the immersive/orientation policy can be re-asserted on resume. */
 +  private mainWindow?: window.Window;
    private crashDiagnostics: ReaCrashDiagnostics = new ReaCrashDiagnostics();
  
-+  /**
-+   * Game mode window policy: immersive full screen, system bars hidden, screen kept awake and the
-+   * ability pinned to landscape. Applied at stage creation and re-applied on every foreground pass,
-+   * because resuming from background can bring the status/navigation bars back.
-+   */
-+  private async applyGameWindow(mainWindow: window.Window): Promise<void> {
-+    try {
-+      await mainWindow.setWindowLayoutFullScreen(true);
-+      await mainWindow.setWindowSystemBarEnable([]);
-+      await mainWindow.setWindowKeepScreenOn(true);
-+      await mainWindow.setPreferredOrientation(window.Orientation.LANDSCAPE);
-+      hilog.info(0x0000, 'TransProbe', 'GAME_WINDOW immersive landscape keep-awake');
-+    } catch (error) {
-+      hilog.warn(0x0000, 'TransProbe', 'GAME_WINDOW failed %{public}s', JSON.stringify(error));
-+    }
-+  }
-+
    private refreshNetwork(): void {
--    try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
-+    try {
-+      // Refresh-rate lock: the assistant can pin the rate the ENGINE is told about, which is what
-+      // Unity reports through Display.getRefreshRate() and what many games use as their FPS ceiling.
-+      // HarmonyOS offers no public API to change the panel's actual refresh rate, so the real value
-+      // is still read every tick and reported when no lock is set.
-+      const lock: number = AppStorage.get<number>('reaRefreshLock') ?? 0;
-+      const actual: number = display.getDefaultDisplaySync().refreshRate;
-+      probe.setDisplayRefreshRate(lock > 0 ? lock : actual);
-+    } catch (_) { }
++    // Upstream now requests a real frame-rate range through the XComponent (see requestHighFrameRate
++    // in ProbePage), so this only reports what the panel is actually running at.
+     try { probe.setDisplayRefreshRate(display.getDefaultDisplaySync().refreshRate); } catch (_) {}
      try {
        const net = connection.getDefaultNetSync();
-       let type: number = 0;
-@@ -44,7 +70,14 @@ export default class ProbeAbility extends UIAbility {
+@@ -44,7 +48,23 @@ export default class ProbeAbility extends UIAbility {
      }
    }
  
 -  onForeground(): void { probe.setAppForeground(true); this.refreshNetwork(); }
 +  onForeground(): void {
-+    probe.setAppForeground(true); this.refreshNetwork();
-+    // Game mode: the system may restore the bars while we were in background; re-assert every time.
++    probe.setAppForeground(true);
++    this.refreshNetwork();
++    /*
++     * Fork addition: resuming can bring the status/navigation bars back, so re-assert the
++     * immersive + landscape + keep-awake policy every time the ability comes to the foreground.
++     */
 +    if (this.mainWindow) {
-+      this.applyGameWindow(this.mainWindow)
-+        .then((): void => { hilog.info(0x0000, 'TransProbe', 'GAME_WINDOW_REAPPLIED foreground'); });
++      const target: window.Window = this.mainWindow;
++      target.setWindowLayoutFullScreen(true)
++        .then((): Promise<void> => target.setWindowSystemBarEnable([]))
++        .then((): Promise<void> => target.setWindowKeepScreenOn(true))
++        .then((): Promise<void> => target.setPreferredOrientation(window.Orientation.LANDSCAPE))
++        .then((): void => { hilog.info(0x0000, 'TransProbe', 'GAME_WINDOW_REAPPLIED foreground'); })
++        .catch((error: Error) => hilog.warn(0x0000, 'TransProbe', 'GAME_WINDOW_REAPPLY failed %{public}s', JSON.stringify(error)));
 +    }
 +  }
    onBackground(): void { probe.setAppForeground(false); }
    onDestroy(): void { probe.setAppForeground(false); if (this.networkTimer >= 0) clearInterval(this.networkTimer); }
  
-@@ -149,10 +182,8 @@ export default class ProbeAbility extends UIAbility {
+@@ -168,6 +188,15 @@ export default class ProbeAbility extends UIAbility {
+       } catch (error) {
+         hilog.warn(0x0000, 'TransProbe', 'BACKGROUND_FAILED %{public}s', JSON.stringify(error));
+       }
++      /*
++       * Fork addition: pin the ability to landscape. The manifest says "landscape" too, but the
++       * window call is what actually keeps a rotation from re-laying-out the surface mid-song.
++       */
++      try {
++        await mainWindow.setPreferredOrientation(window.Orientation.LANDSCAPE);
++      } catch (error) {
++        hilog.warn(0x0000, 'TransProbe', 'ORIENTATION_FAILED %{public}s', JSON.stringify(error));
++      }
+     };
+ 
+     const loadPage = (): void => {
+@@ -188,7 +217,10 @@ export default class ProbeAbility extends UIAbility {
+         } catch (error) {
+           hilog.warn(0x0000, 'TransProbe', 'COLOR_MODE_FAILED %{public}s', JSON.stringify(error));
+         }
+-        windowStage.getMainWindow().then((mainWindow: window.Window) => enterImmersive(mainWindow))
++        windowStage.getMainWindow().then((mainWindow: window.Window) => {
++          this.mainWindow = mainWindow;
++          return enterImmersive(mainWindow);
++        })
+           .catch((error: Error) => hilog.warn(0x0000, 'TransProbe', 'IMMERSIVE_REAPPLY failed %{public}s', JSON.stringify(error)));
        });
      };
+@@ -201,6 +233,7 @@ export default class ProbeAbility extends UIAbility {
+       }
+     };
      windowStage.getMainWindow().then(async (mainWindow: window.Window) => {
--      await mainWindow.setWindowLayoutFullScreen(true);
--      await mainWindow.setWindowSystemBarEnable([]);
--      await mainWindow.setWindowKeepScreenOn(true);
--      hilog.info(0x0000, 'TransProbe', 'PROBE_WINDOW_KEEP_AWAKE enabled; fullscreen');
 +      this.mainWindow = mainWindow;
-+      await this.applyGameWindow(mainWindow);
+       await enterImmersive(mainWindow);
+       await keepAwake(mainWindow);
        loadPage();
-     }).catch((error: Error) => {
-       hilog.warn(0x0000, 'TransProbe', 'WINDOW_SETUP failed %{public}s', JSON.stringify(error));
 diff --git a/entry/src/main/module.json5 b/entry/src/main/module.json5
-index d69f6e3..f7f2f9b 100644
+index 75d8637..efbdef7 100644
 --- a/entry/src/main/module.json5
 +++ b/entry/src/main/module.json5
 @@ -32,7 +32,7 @@
          "label": "$string:EntryAbility_label",
-         "startWindowIcon": "$media:rea_start_blank",
+         "startWindowIcon": "$media:icon",
          "startWindowBackground": "$color:start_window_background",
 -        "orientation": "auto_rotation_landscape",
 +        "orientation": "landscape",
          "exported": true,
          "skills": [
            {
+@@ -69,7 +69,14 @@
+     ],
+     "requestPermissions": [
+       { "name": "ohos.permission.GET_NETWORK_INFO" },
+-      { "name": "ohos.permission.INTERCEPT_INPUT_EVENT" },
++      /*
++       * Fork note: upstream also declares ohos.permission.INTERCEPT_INPUT_EVENT here (exclusive
++       * touch). That permission is ACL-protected, so a HAP signed with an ordinary "automatically
++       * generated" DevEco debug profile cannot be installed at all with it declared
++       * (install failed due to grant request permissions failed / 9568289). It is removed for this
++       * fork; the runtime request in ProbePage then simply comes back denied and the exclusive-touch
++       * option stays inert, while the rest of the adapter is unaffected.
++       */
+       {
+         "name": "ohos.permission.INTERNET",
+         "usedScene": {
