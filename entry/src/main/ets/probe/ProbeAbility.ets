@@ -197,6 +197,18 @@ export default class ProbeAbility extends UIAbility {
       } catch (error) {
         hilog.warn(0x0000, 'TransProbe', 'ORIENTATION_FAILED %{public}s', JSON.stringify(error));
       }
+      /*
+       * Fork addition: put the window into immersive mode. Without this a palm swiping down from the
+       * top edge still opens the control centre mid-song (which contains the screenshot and screen
+       * recording toggles, and takes focus so the game pauses). Immersive mode tells the system to
+       * keep the bars away and stop treating edge swipes as system gestures.
+       */
+      try {
+        mainWindow.setImmersiveModeEnabledState(true);
+        hilog.info(0x0000, 'TransProbe', 'IMMERSIVE_MODE enabled');
+      } catch (error) {
+        hilog.warn(0x0000, 'TransProbe', 'IMMERSIVE_MODE_FAILED %{public}s', JSON.stringify(error));
+      }
     };
 
     const loadPage = (): void => {

@@ -1151,6 +1151,7 @@ struct ProbePage {
         await mainWindow.setWindowSystemBarEnable([]);
         await mainWindow.setWindowKeepScreenOn(this.gameModeOn);
         await mainWindow.setPreferredOrientation(window.Orientation.LANDSCAPE);
+        mainWindow.setImmersiveModeEnabledState(true);
         this.assistantStatus = '沉浸式已重新应用';
         hilog.info(0x0000, 'TransProbe', 'ASSISTANT immersive reapplied keepAwake=%{public}d', this.gameModeOn ? 1 : 0);
       } catch (error) {
