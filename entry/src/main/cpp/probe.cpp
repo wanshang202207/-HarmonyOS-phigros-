@@ -127,8 +127,12 @@ extern "C" const char *ReaRunTracedGfx();
 extern "C" const char *ReaBreakpointTrace();
 extern "C" const char *ReaAbiSelfTest();
 extern "C" void ReaQueueTouch(int,int,double,double,double);
+extern "C" void ReaQueueTouchSnapshot(int,int,double,double,const int*,const double*,const double*,int,double);
 extern "C" bool ReaNativeTouchAvailable();
 extern "C" void ReaBindNativeTouch(napi_env,napi_value);
+/* Touch options owned by jni_emu.cpp; the options sheet flips them live. */
+extern "C" void ReaSetTouchOption(const char *,bool);
+extern "C" bool ReaTouchOption(const char *);
 extern "C" void ReaSetSystemLocale(const char *);
 extern "C" void ReaSetNetworkType(int);
 extern "C" void ReaSetSystemProxy(const char *);
@@ -216,6 +220,44 @@ napi_value Touch(napi_env env,napi_callback_info info)
     if(count==5 && napi_get_value_int32(env,args[0],&action)==napi_ok &&
         napi_get_value_int32(env,args[1],&id)==napi_ok && napi_get_value_double(env,args[2],&x)==napi_ok &&
         napi_get_value_double(env,args[3],&y)==napi_ok && napi_get_value_double(env,args[4],&timestamp)==napi_ok)ReaQueueTouch(action,id,x,y,timestamp);
+    napi_value result;napi_get_undefined(env,&result);return result;
+}
+
+napi_value TouchSnapshot(napi_env env,napi_callback_info info)
+{
+    /*
+     * touchSnapshot(type, changedId, changedX, changedY, ids[], xs[], ys[], timestamp)
+     *
+     * The ArkTS fallback path has the same problem as the native callback: one onTouch per frame means
+     * only the frame's last touch event arrives, so changedTouches cannot describe a frame in which
+     * two fingers changed. event.touches carries the whole pressed set, and the native side reconciles
+     * it against what the engine holds.
+     */
+    size_t count=8;napi_value args[8]{};
+    napi_get_cb_info(env,info,&count,args,nullptr,nullptr);
+    if(count<8){napi_value out;napi_get_undefined(env,&out);return out;}
+    int32_t action=2,changedId=-1;double changedX=0,changedY=0,timestamp=0;
+    napi_get_value_int32(env,args[0],&action);
+    napi_get_value_int32(env,args[1],&changedId);
+    napi_get_value_double(env,args[2],&changedX);
+    napi_get_value_double(env,args[3],&changedY);
+    napi_get_value_double(env,args[7],&timestamp);
+    const size_t kMax=10;
+    uint32_t length=0;
+    if(napi_get_array_length(env,args[4],&length)!=napi_ok)length=0;
+    if(length>kMax)length=(uint32_t)kMax;
+    int ids[kMax]{};
+    double xs[kMax]{},ys[kMax]{};
+    int n=0;
+    for(uint32_t i=0;i<length;++i){
+        napi_value value;int32_t id=0;double x=0,y=0;
+        if(napi_get_element(env,args[4],i,&value)!=napi_ok || napi_get_value_int32(env,value,&id)!=napi_ok)continue;
+        if(napi_get_element(env,args[5],i,&value)!=napi_ok || napi_get_value_double(env,value,&x)!=napi_ok)continue;
+        if(napi_get_element(env,args[6],i,&value)!=napi_ok || napi_get_value_double(env,value,&y)!=napi_ok)continue;
+        if(id<0)continue;
+        ids[n]=id;xs[n]=x;ys[n]=y;++n;
+    }
+    ReaQueueTouchSnapshot(action,changedId,changedX,changedY,ids,xs,ys,n,timestamp);
     napi_value result;napi_get_undefined(env,&result);return result;
 }
 
@@ -312,8 +354,268 @@ napi_value RunAbiTest(napi_env env, napi_callback_info info)
     return out;
 }
 
-napi_value Init(napi_env env, napi_value exports)
+/*
+ * Implemented in asset_zip.cpp: the imported Android APK is the asset source now, so ArkTS must say
+ * where the cache lives and confirm the archive is readable before the engine is handed a surface.
+ */
+extern "C" bool ReaConfigureAssetCache(const char *directory);
+extern "C" bool ReaPrepareImportedAssets();
+/* Implemented in asset_zip.cpp: extraction progress, lock free so polling never blocks it. */
+extern "C" void ReaAssetPreparationStatus(uint64_t *done, uint64_t *total, uint64_t *bytes,
+                                          uint64_t *bytesTotal, int *active);
+
+struct AssetPreparation {
+    napi_deferred deferred = nullptr;
+    napi_async_work work = nullptr;
+    bool okay = false;
+};
+
+/* Runs off the JS thread: the first pass reads the APK's central directory. */
+void PrepareAssets(napi_env env, void *data)
 {
+    AssetPreparation *preparation = static_cast<AssetPreparation *>(data);
+    preparation->okay = ReaPrepareImportedAssets();
+}
+
+void AssetsPrepared(napi_env env, napi_status status, void *data)
+{
+    AssetPreparation *preparation = static_cast<AssetPreparation *>(data);
+    napi_value result = nullptr;
+    napi_get_boolean(env, status == napi_ok && preparation->okay, &result);
+    napi_resolve_deferred(env, preparation->deferred, result);
+    napi_delete_async_work(env, preparation->work);
+    delete preparation;
+}
+
+napi_value ConfigureAssetCache(napi_env env, napi_callback_info info)
+{
+    size_t count = 1;
+    napi_value argument = nullptr;
+    napi_get_cb_info(env, info, &count, &argument, nullptr, nullptr);
+    char text[512] = {0};
+    size_t length = 0;
+    bool okay = false;
+    if (count == 1 && napi_get_value_string_utf8(env, argument, text, sizeof(text), &length) == napi_ok) {
+        okay = ReaConfigureAssetCache(text);
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, okay, &out);
+    return out;
+}
+
+napi_value PrepareImportedAssets(napi_env env, napi_callback_info info)
+{
+    napi_deferred deferred = nullptr;
+    napi_value promise = nullptr;
+    AssetPreparation *preparation = nullptr;
+    napi_value name = nullptr;
+
+    if (napi_create_promise(env, &deferred, &promise) == napi_ok) {
+        preparation = new AssetPreparation();
+        preparation->deferred = deferred;
+        napi_create_string_utf8(env, "prepareImportedAssets", NAPI_AUTO_LENGTH, &name);
+        if (napi_create_async_work(env, nullptr, name, PrepareAssets, AssetsPrepared, preparation,
+                                   &preparation->work) == napi_ok) {
+            if (napi_queue_async_work(env, preparation->work) == napi_ok) return promise;
+            napi_delete_async_work(env, preparation->work);
+        }
+        delete preparation;
+    }
+
+    napi_value out = nullptr;
+    napi_get_boolean(env, false, &out);
+    return out;
+}
+
+/*
+ * Progress of the up-front extraction, for the import screen. Polled from ArkTS while the worker
+ * runs, so it only reads the counters and never touches the asset locks.
+ */
+napi_value AssetPreparationStatus(napi_env env, napi_callback_info info)
+{
+    uint64_t done = 0, total = 0, bytes = 0, bytesTotal = 0;
+    int active = 0;
+    ReaAssetPreparationStatus(&done, &total, &bytes, &bytesTotal, &active);
+
+    napi_value out = nullptr;
+    napi_value value = nullptr;
+    napi_create_object(env, &out);
+    napi_get_boolean(env, active != 0, &value);
+    napi_set_named_property(env, out, "active", value);
+    napi_create_int64(env, (int64_t)done, &value);
+    napi_set_named_property(env, out, "done", value);
+    napi_create_int64(env, (int64_t)total, &value);
+    napi_set_named_property(env, out, "total", value);
+    napi_create_int64(env, (int64_t)bytes, &value);
+    napi_set_named_property(env, out, "bytes", value);
+    napi_create_int64(env, (int64_t)bytesTotal, &value);
+    napi_set_named_property(env, out, "bytesTotal", value);
+    return out;
+}
+
+/*
+ * Implemented in input_intercept.cpp: exclusive touch through INTERCEPT_INPUT_EVENT. While it is
+ * installed the window stops receiving input, so the interceptor is what feeds the engine.
+ */
+extern "C" bool ReaInputInterceptStart(int *outResult);
+extern "C" bool ReaInputInterceptStop();
+extern "C" void ReaInputInterceptState(int *active, int *lastResult, unsigned long long *events);
+
+napi_value StartInputIntercept(napi_env env, napi_callback_info info)
+{
+    int result = -1;
+    const bool okay = ReaInputInterceptStart(&result);
+    napi_value out = nullptr;
+    napi_value value = nullptr;
+    napi_create_object(env, &out);
+    napi_get_boolean(env, okay, &value);
+    napi_set_named_property(env, out, "ok", value);
+    napi_create_int32(env, result, &value);
+    napi_set_named_property(env, out, "result", value);
+    return out;
+}
+
+napi_value StopInputIntercept(napi_env env, napi_callback_info info)
+{
+    napi_value out = nullptr;
+    napi_get_boolean(env, ReaInputInterceptStop(), &out);
+    return out;
+}
+
+napi_value InputInterceptState(napi_env env, napi_callback_info info)
+{
+    int active = 0, lastResult = -1;
+    unsigned long long events = 0;
+    ReaInputInterceptState(&active, &lastResult, &events);
+
+    napi_value out = nullptr;
+    napi_value value = nullptr;
+    napi_create_object(env, &out);
+    napi_get_boolean(env, active != 0, &value);
+    napi_set_named_property(env, out, "active", value);
+    napi_create_int32(env, lastResult, &value);
+    napi_set_named_property(env, out, "result", value);
+    napi_create_int64(env, (int64_t)events, &value);
+    napi_set_named_property(env, out, "events", value);
+    return out;
+}
+
+/*
+ * Implemented in jni_emu.cpp: the engine render loop reports its own frame rate. This is the rate at
+ * which nativeRender actually returns, not the display's refresh capability.
+ */
+extern "C" void ReaFrameStats(uint32_t *fps, unsigned long long *frames);
+
+napi_value FrameStats(napi_env env, napi_callback_info info)
+{
+    uint32_t fps = 0;
+    unsigned long long frames = 0;
+    ReaFrameStats(&fps, &frames);
+
+    napi_value out = nullptr;
+    napi_value value = nullptr;
+    napi_create_object(env, &out);
+    napi_create_uint32(env, fps, &value);
+    napi_set_named_property(env, out, "fps", value);
+    napi_create_int64(env, (int64_t)frames, &value);
+    napi_set_named_property(env, out, "frames", value);
+    return out;
+}
+
+/*
+ * Runtime frame-rate request from the options sheet. 0 means the compositor accepted the range;
+ * a negative value means the request was refused or deferred (no surface yet).
+ */
+extern "C" int ReaRequestFrameRate(int hz);
+
+napi_value RequestFrameRate(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    int32_t hz = 0;
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1 || napi_get_value_int32(env, argv[0], &hz) != napi_ok) {
+        napi_value failed = nullptr;
+        napi_create_int32(env, -1, &failed);
+        return failed;
+    }
+    napi_value out = nullptr;
+    napi_create_int32(env, ReaRequestFrameRate(hz), &out);
+    return out;
+}
+
+/*
+ * Implemented in jni_emu.cpp. Detailed tracing is what pins down a hang, and it is heavy: every
+ * framework call plus both edges of nativeRender lands in hilog. Off unless the debug switch is on.
+ */
+extern "C" void ReaSetJniTrace(bool on);
+extern "C" bool ReaJniTraceState();
+
+napi_value SetJniTrace(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool on = false;
+    if (argc >= 1) napi_get_value_bool(env, args[0], &on);
+    ReaSetJniTrace(on);
+    napi_value out = nullptr;
+    napi_get_boolean(env, ReaJniTraceState(), &out);
+    return out;
+}
+
+/*
+ * Frame health. stuckMs is 0 whenever no frame is in flight, so a pause, a lost surface or a
+ * not-yet-started engine can never look like a hang.
+ */
+extern "C" void ReaFrameHealth(unsigned long long *serial, unsigned int *stuckMs, unsigned long long *frames);
+
+napi_value FrameHealth(napi_env env, napi_callback_info info)
+{
+    unsigned long long serial = 0;
+    unsigned int stuckMs = 0;
+    unsigned long long frames = 0;
+    ReaFrameHealth(&serial, &stuckMs, &frames);
+
+    napi_value out = nullptr;
+    napi_value value = nullptr;
+    napi_create_object(env, &out);
+    napi_create_int64(env, (int64_t)serial, &value);
+    napi_set_named_property(env, out, "serial", value);
+    napi_create_uint32(env, stuckMs, &value);
+    napi_set_named_property(env, out, "stuckMs", value);
+    napi_create_int64(env, (int64_t)frames, &value);
+    napi_set_named_property(env, out, "frames", value);
+    return out;
+}
+
+/*
+ * Links the engine asked the platform to open (Application.OpenURL). Empty string means nothing is
+ * pending; the page drains this on its tick and hands the URL to the system handler.
+ */
+extern "C" int ReaTakeExternalOpen(char *out, int capacity);
+
+napi_value TakeExternalOpen(napi_env env, napi_callback_info info)
+{
+    char buffer[2048];
+    const int length = ReaTakeExternalOpen(buffer, (int)sizeof(buffer));
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, length > 0 ? buffer : "", (size_t)(length > 0 ? length : 0), &out);
+    return out;
+}
+
+napi_value SetTouchOption(napi_env env,napi_callback_info info)
+{
+    size_t count=2;napi_value args[2];napi_get_cb_info(env,info,&count,args,nullptr,nullptr);
+    char name[64]={0};size_t length=0;bool on=false;
+    if(count==2 && napi_get_value_string_utf8(env,args[0],name,sizeof(name),&length)==napi_ok &&
+       napi_get_value_bool(env,args[1],&on)==napi_ok){
+        ReaSetTouchOption(name,on);
+    }
+    return nullptr;
+}
+
+napi_value Init(napi_env env, napi_value exports){
     napi_property_descriptor descriptors[] = {
         {"run", nullptr, Run, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"jni", nullptr, RunJni, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -327,6 +629,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"breakpoint", nullptr, RunBreakpoint, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"abitest", nullptr, RunAbiTest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"touch", nullptr, Touch, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"touchSnapshot", nullptr, TouchSnapshot, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"nativeTouchAvailable", nullptr, NativeTouchAvailable, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSystemLocale", nullptr, SetSystemLocale, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setNetworkType", nullptr, SetNetworkType, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -337,7 +640,39 @@ napi_value Init(napi_env env, napi_value exports)
         {"setSdkAuthState", nullptr, SetSdkAuthState, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseBridge", nullptr, ReleaseBridge, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"publishCrashReport", nullptr, PublishCrashReport, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"configureAssetCache", nullptr, ConfigureAssetCache, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"prepareImportedAssets", nullptr, PrepareImportedAssets, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"assetPreparationStatus", nullptr, AssetPreparationStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startInputIntercept", nullptr, StartInputIntercept, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"stopInputIntercept", nullptr, StopInputIntercept, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"inputInterceptState", nullptr, InputInterceptState, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"frameStats", nullptr, FrameStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"requestFrameRate", nullptr, RequestFrameRate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setJniTrace", nullptr, SetJniTrace, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"frameHealth", nullptr, FrameHealth, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"takeExternalOpen", nullptr, TakeExternalOpen, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setTouchOption", nullptr, SetTouchOption, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
+    /*
+     * Build identity. Which file the loader actually mapped - and how many bytes it has - is the only
+     * way to prove from a log that a freshly installed package is really the one running; a stale
+     * process or a stale package both look identical to "the new trace is silent".
+     */
+    {
+        Dl_info info{};
+        const char *path = (dladdr((void *)&Init, &info) && info.dli_fname) ? info.dli_fname : "(unnamed)";
+        struct stat st{};
+        const long size = stat(path, &st) == 0 ? (long)st.st_size : -1;
+        LOGI("TOUCH_BUILD v13 so=%{public}s size=%{public}ld", path, size);
+        LOGI("SYNC_DEADLOCK_FIX on=1 table_reentrant=1 wait_unmasked=1 reclaim_ms=250");
+    }
+    /*
+     * Which shaping switches are live. The defaults changed in v11, and "the new package is still
+     * stuttering" is impossible to judge without knowing whether the old switches are still on.
+     */
+    LOGI("TOUCH_OPTIONS predict=%{public}d jitter=%{public}d coalesce=%{public}d dupe=%{public}d tool=%{public}d",
+         (int)ReaTouchOption("predict"), (int)ReaTouchOption("jitter"), (int)ReaTouchOption("coalesce"),
+         (int)ReaTouchOption("dupeRecover"), (int)ReaTouchOption("toolFilter"));
     napi_define_properties(env, exports, sizeof(descriptors)/sizeof(descriptors[0]), descriptors);
     ReaExportPlatform(env,exports);
     ReaBindNativeTouch(env,exports);

@@ -43,6 +43,7 @@ extern "C" void ReaLogUnityJobs();
 #include <map>
 #include <string>
 #include <vector>
+#include <deque>
 #include <unordered_set>
 #include <unordered_map>
 #include <mutex>
@@ -231,6 +232,39 @@ bool FrameworkArguments(MethodRef *method, void *raw, bool array,
     return true;
 }
 
+/*
+ * Links the engine hands to the platform (Application.OpenURL -> Intent.ACTION_VIEW -> startActivity).
+ * The engine has no way to receive a result, so a single slot is enough: newest wins, the page drains
+ * it on its next tick and opens the system handler.
+ */
+static std::mutex g_externalOpenMutex;
+static std::string g_externalOpenUrl;
+
+extern "C" void ReaQueueExternalOpen(const char *url)
+{
+    if (!url || !*url) return;
+    {
+        std::lock_guard<std::mutex> lock(g_externalOpenMutex);
+        g_externalOpenUrl = url;
+    }
+    Emit("EXTERNAL_OPEN requested url=%s", url);
+}
+
+extern "C" int ReaTakeExternalOpen(char *out, int capacity)
+{
+    std::string url;
+    {
+        std::lock_guard<std::mutex> lock(g_externalOpenMutex);
+        if (g_externalOpenUrl.empty()) return 0;
+        url.swap(g_externalOpenUrl);
+    }
+    if (!out || capacity <= 0) return 0;
+    const int length = (int)url.size() < capacity - 1 ? (int)url.size() : capacity - 1;
+    memcpy(out, url.c_str(), (size_t)length);
+    out[length] = '\0';
+    return length;
+}
+
 FakeObject *NewObject(const std::string &cls)
 {
     FakeObject *obj = new FakeObject();
@@ -286,6 +320,21 @@ std::vector<FakeObject *> g_systemRoots;
 thread_local FakeObject *g_pendingException=nullptr;
 const char *g_packageName = "com.PigeonGames.Phigros";
 bool g_traceJni = false;
+/*
+ * Runtime switch behind 调试 -> 详细日志. g_traceJni above is capped at 120 calls and only lives for
+ * the duration of an initJni trace; this one is uncapped and stays on until switched off. It records
+ * every framework call plus both edges of nativeRender, which is what pins down a hang: the last
+ * call the frame thread made before it stopped returning.
+ */
+std::atomic<bool> g_jniTraceAll{false};
+extern "C" void ReaSetJniTrace(bool on)
+{
+    g_jniTraceAll.store(on, std::memory_order_relaxed);
+    // Announced on every change: without this line an empty trace is indistinguishable from a
+    // switch that never reached the native layer.
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0, "TransJni", "JNI_TRACE set enabled=%{public}d", on ? 1 : 0);
+}
+extern "C" bool ReaJniTraceState() { return g_jniTraceAll.load(std::memory_order_relaxed); }
 bool g_manualIl2cppInit = false;
 unsigned long g_unityBase = 0;
 bool g_callChainRoot = false;
@@ -420,6 +469,11 @@ static FakeObject *MakeStringObject(const char *value)
 
 void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,void *arg2,void *arg3)
 {
+    // Every framework call passes through here, including the ones answered further down, so this
+    // is the one place that can show what the engine was doing right before it stopped.
+    if (m && g_jniTraceAll.load(std::memory_order_relaxed))
+        Emit("JNI_TRACE %s.%s %s", obj ? obj->cls.c_str() : m->cls.c_str(), m->name.c_str(),
+             m->signature.c_str());
     /*
      * Start-up calls the engine makes once initialisation gets going. They are answered here without
      * depending on the exact class, because the engine reaches them through several wrappers.
@@ -574,6 +628,17 @@ void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,v
             if(name=="isNotAdult")return (void *)(intptr_t)(!g_sdkAllowed||g_sdkAge<18);
         }
         if (name == "<init>") {
+            if (obj && m->cls == "android/content/Intent") {
+                // Intent(String action) and Intent(String action, Uri data) both carry the payload
+                // that startActivity has to open; keep it on the object.
+                if (IsFakeObject(arg0)) obj->strs["action"] = static_cast<FakeObject *>(arg0)->strs["value"];
+                else obj->strs["action"] = ArgToString(arg0);
+                if (IsFakeObject(arg1)) {
+                    auto *data = static_cast<FakeObject *>(arg1);
+                    if (!data->strs["value"].empty()) obj->strs["data"] = data->strs["value"];
+                }
+            }
+            if (obj && m->cls == "android/net/Uri") obj->strs["value"] = ArgToString(arg0);
             if (obj && m->signature == "(J)V") obj->ints["cookie"] = (int64_t)(intptr_t)arg0;
             if (obj && m->cls == "java/lang/Thread") obj->refs["runnable"] = arg0;
             if (obj && m->cls == "android/os/HandlerThread") {
@@ -598,6 +663,79 @@ void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,v
                 uint64_t count=g_stringConstructions.fetch_add(1,std::memory_order_relaxed)+1;
                 if(g_traceJni||count<=4)Emit("JNI_CONSTRUCT %s %s",m->cls.c_str(),m->signature.c_str());
             }else Emit("JNI_CONSTRUCT %s %s", m->cls.c_str(), m->signature.c_str());
+            return nullptr;
+        }
+
+        /*
+         * Uri and Intent: the surface Application.OpenURL and share/link buttons need. The engine only
+         * ever hands a URL over and expects the platform to open it, so the payload is what matters.
+         */
+        if (m->cls == "android/net/Uri") {
+            if (name == "parse" || name == "fromFile" || name == "fromParts" || name == "withAppendedPath") {
+                FakeObject *uri = NewObject("android/net/Uri");
+                uri->strs["value"] = ArgToString(arg0);
+                return uri;
+            }
+            if (obj) {
+                if (name == "toString" || name == "getPath" || name == "getEncodedPath")
+                    return MakeStringObject(obj->strs["value"].c_str());
+                if (name == "getScheme") {
+                    const std::string &value = obj->strs["value"];
+                    auto colon = value.find(':');
+                    return MakeStringObject(colon == std::string::npos ? "" : value.substr(0, colon).c_str());
+                }
+            }
+        }
+        if (m->cls == "android/content/Intent") {
+            if (name == "setData" || name == "setDataAndType" || name == "setDataAndNormalize") {
+                if (obj && IsFakeObject(arg0)) {
+                    const std::string &value = static_cast<FakeObject *>(arg0)->strs["value"];
+                    if (!value.empty()) obj->strs["data"] = value;
+                }
+                return obj;
+            }
+            if (name == "setAction") {
+                if (obj) obj->strs["action"] = IsFakeObject(arg0)
+                                                   ? static_cast<FakeObject *>(arg0)->strs["value"]
+                                                   : ArgToString(arg0);
+                return obj;
+            }
+            if (name == "putExtra") {
+                // Only the text extra matters here: it is what a share sheet or a view intent carries.
+                if (obj && IsFakeObject(arg0) && IsFakeObject(arg1)) {
+                    const std::string &key = static_cast<FakeObject *>(arg0)->strs["value"];
+                    const std::string &value = static_cast<FakeObject *>(arg1)->strs["value"];
+                    if (key.find("TEXT") != std::string::npos && !value.empty()) obj->strs["extraText"] = value;
+                }
+                return obj;
+            }
+            if (name == "getData" || name == "getDataString") {
+                if (!obj) return nullptr;
+                if (name == "getData") {
+                    FakeObject *uri = NewObject("android/net/Uri");
+                    uri->strs["value"] = obj->strs["data"];
+                    return uri;
+                }
+                return MakeStringObject(obj->strs["data"].c_str());
+            }
+            if (name == "getAction") return MakeStringObject(obj ? obj->strs["action"].c_str() : "");
+            if (name == "addFlags" || name == "setFlags" || name == "setPackage" || name == "setClassName" ||
+                name == "setComponent" || name == "setType" || name == "setFlags")
+                return obj;
+        }
+        /*
+         * The launch itself. Nothing comes back to the engine, so the URL is queued for the page,
+         * which opens it with the system handler; dropping it silently is what made external links
+         * dead before.
+         */
+        if (obj && (name == "startActivity" || name == "startActivityForResult" || name == "startActivityIfNeeded")) {
+            FakeObject *intent = IsFakeObject(arg0) ? static_cast<FakeObject *>(arg0) : nullptr;
+            if (intent) {
+                std::string target = intent->strs["data"];
+                if (target.empty()) target = intent->strs["extraText"];
+                if (!target.empty()) ReaQueueExternalOpen(target.c_str());
+                else Emit("EXTERNAL_OPEN skipped: intent carries no data");
+            }
             return nullptr;
         }
 
@@ -900,6 +1038,18 @@ void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,v
     const std::string &name = m->name;
 
     if (cls == "android/view/MotionEvent") {
+        /*
+         * Interrogation counters. Injection is synchronous, so once the call returns these say exactly
+         * how the engine asked about this event: an event it consumed usually costs one action read and
+         * one pointer-count read. A chord member that reads less - or nothing - was ignored inside the
+         * engine, which is the difference between "we lost it" and "it refused it".
+         */
+        if (ReaJniTraceState()) {
+            if (name == "getAction" || name == "getActionMasked") obj->ints["probeAct"]++;
+            if (name == "getPointerCount") obj->ints["probePc"]++;
+            if (name == "getPointerId" || name == "findPointerIndex") obj->ints["probeId"]++;
+            if (name == "getX" || name == "getRawX") obj->ints["probeX"]++;
+        }
         if (name == "getSource") return (void *)(intptr_t)0x1002;
         if (name == "getPointerCount") return (void *)(intptr_t)obj->touchPoints.size();
         if (name == "getAction" || name == "getActionMasked" || name == "getActionIndex") {
@@ -1936,8 +2086,11 @@ static double FloatingResult(FakeObject *object,MethodRef *method,void *index)
     if (object->cls=="android/view/MotionEvent") {
         size_t point=(uintptr_t)index;
         if (name=="getRawX" || name=="getRawY")point=0;
-        if (name=="getX" || name=="getRawX" || name=="getY" || name=="getRawY")
+        if (name=="getX" || name=="getRawX" || name=="getY" || name=="getRawY") {
+            /* Counted here as well as in the other dispatch: this is the path Unity's float reads take. */
+            if (ReaJniTraceState()) object->ints["probeX"]++;
             return point<object->touchPoints.size() ? ((name=="getX" || name=="getRawX")?object->touchPoints[point].x:object->touchPoints[point].y) : 0;
+        }
         if (name=="getPressure" || name=="getSize" || name=="getXPrecision" || name=="getYPrecision")return 1;
         return 0;
     }
@@ -2892,6 +3045,12 @@ static pthread_t g_frameThread;
 static std::atomic<bool> g_frameThreadValid{false};
 static std::atomic<bool> g_frameInProgress{false};
 static std::atomic<uint64_t> g_frameSerial{0};
+/*
+ * When the frame currently inside nativeRender started, or -1 when no frame is in flight. The page
+ * polls this and treats a frame that has been running for seconds as a dead engine rather than as a
+ * slow one - normal frames here are 7-25 ms, so the margin is measured in hundreds.
+ */
+static std::atomic<int64_t> g_frameStartNs{-1};
 static volatile unsigned long g_hangPc = 0;
 static volatile unsigned long g_hangLr = 0;
 static volatile unsigned long g_hangSp = 0;
@@ -3541,48 +3700,151 @@ static void *g_inputInject=nullptr;
 static std::mutex g_touchStateMutex;
 static std::map<int,TouchPoint> g_activeTouches;
 static int64_t g_touchDownTime=0;
-struct TouchMetrics {
-    uint64_t count=0,validSource=0,rejected=0,lastSequence=0;
-    int64_t lastSource=0,lastEntry=0,lastDone=0,sourceSum=0,sourceMax=0,injectSum=0,injectMax=0;
-    int active=0;
-};
-static std::mutex g_touchMetricsMutex;
-static TouchMetrics g_touchMetrics;
-static TouchMetrics TouchSnapshot(){std::lock_guard<std::mutex> lock(g_touchMetricsMutex);return g_touchMetrics;}
-static void RecordTouchFrame(const TouchMetrics &before,int64_t frameDone)
+
+/*
+ * Touch options. Read on every event, so a toggle takes effect on the next touch instead of the next
+ * launch.
+ *
+ * Since v11 only the switches that do *not* reinterpret the reported position are on by default. A
+ * predicted or filtered coordinate is a guess, and a guess on a hold note is how a hold "breaks" while
+ * the finger never moved. v12 also makes the merge a frame merge: it folds the moves already queued
+ * into one MotionEvent (which is what a real device sends), and it never changes a coordinate.
+ */
+static std::atomic<bool> g_optPredict{false};     /* extrapolate a move to the next frame (v11: off) */
+static std::atomic<bool> g_optJitter{false};      /* drop sub-pixel move noise (v11: off) */
+static std::atomic<bool> g_optCoalesce{true};     /* one MOVE per input frame instead of one per finger */
+static std::atomic<bool> g_optDupeRecover{true};  /* repair a new finger on a recycled id */
+static std::atomic<bool> g_optToolFilter{true};   /* keep pen/palm/knuckle out of the engine */
+
+extern "C" void ReaSetTouchOption(const char *name,bool on)
 {
-    static uint64_t observed=0,lastPrinted=0;
-    static int64_t lastPrintNs=0;
-    static double samples[256]{};
-    static unsigned sampleCount=0,nextSample=0;
-    if(before.lastSequence && before.lastSequence!=observed){
-        observed=before.lastSequence;
-        int64_t from=before.lastSource>0?before.lastSource:before.lastEntry;
-        if(frameDone>=from){samples[nextSample++%256]=(frameDone-from)/1e6;sampleCount=std::min(sampleCount+1,256U);}
-    }
-    if(before.count==lastPrinted || frameDone-lastPrintNs<2000000000LL)return;
-    double sorted[256];std::copy(samples,samples+sampleCount,sorted);std::sort(sorted,sorted+sampleCount);
-    double p50=sampleCount?sorted[(sampleCount-1)*50/100]:-1,p95=sampleCount?sorted[(sampleCount-1)*95/100]:-1;
-    Emit("TOUCH_LATENCY count=%llu sourceValid=%llu source_to_app_avg_ms=%.3f source_to_app_max_ms=%.3f inject_avg_ms=%.3f inject_max_ms=%.3f next_render_p50_ms=%.3f next_render_p95_ms=%.3f active=%d rejected=%llu",
-        (unsigned long long)before.count,(unsigned long long)before.validSource,
-        before.validSource?before.sourceSum/1e6/before.validSource:-1,before.sourceMax/1e6,
-        before.count?before.injectSum/1e6/before.count:0,before.injectMax/1e6,p50,p95,before.active,(unsigned long long)before.rejected);
-    lastPrinted=before.count;lastPrintNs=frameDone;
+    if(!name)return;
+    std::atomic<bool> *slot=nullptr;
+    const std::string key(name);
+    if(key=="predict")slot=&g_optPredict;
+    else if(key=="jitter")slot=&g_optJitter;
+    else if(key=="coalesce")slot=&g_optCoalesce;
+    else if(key=="dupeRecover")slot=&g_optDupeRecover;
+    else if(key=="toolFilter")slot=&g_optToolFilter;
+    if(!slot){Emit("TOUCH_OPT_UNKNOWN name=%s",name);return;}
+    slot->store(on,std::memory_order_relaxed);
+    Emit("TOUCH_OPT name=%s on=%d",name,(int)on);
 }
-static void SubmitTouch(const TouchInput &input,bool cancelForPause=false)
+extern "C" bool ReaTouchOption(const char *name)
 {
-    std::lock_guard<std::mutex> lock(g_touchStateMutex);
+    if(!name)return false;
+    /* strcmp on the way in: this is read once per touch event, and a std::string built for the lookup
+     * was a heap allocation on the very path that must never wait for memory. */
+    if(strcmp(name,"predict")==0)return g_optPredict.load(std::memory_order_relaxed);
+    if(strcmp(name,"jitter")==0)return g_optJitter.load(std::memory_order_relaxed);
+    if(strcmp(name,"coalesce")==0)return g_optCoalesce.load(std::memory_order_relaxed);
+    if(strcmp(name,"dupeRecover")==0)return g_optDupeRecover.load(std::memory_order_relaxed);
+    if(strcmp(name,"toolFilter")==0)return g_optToolFilter.load(std::memory_order_relaxed);
+    return false;
+}
+/* Last raw sample per finger: the velocity estimate behind prediction and the reference for jitter. */
+/*
+ * Touch latency used to be sampled here: every injection took a metrics mutex and every frame copied
+ * the sample ring and sorted 256 doubles, so a two second timer could print a five number summary. That
+ * summary has served its purpose, and both the per-event lock and the per-frame sort were pure cost on
+ * the two threads that must never stall - so they are gone. Frame pacing is now measured directly in
+ * the render loop (FRAME_HITCH), which attributes a dropped frame instead of describing touch.
+ */
+/*
+ * Injection core; the caller holds g_touchStateMutex.
+ *
+ * Every event is rebuilt from g_activeTouches, so it describes the whole finger set at once - the
+ * MotionEvent shim answers getPointerCount/getPointerId/getX/getY out of event->touchPoints - and the
+ * engine never has to infer which pointers exist from a single changed one.
+ */
+static bool SubmitTouchLocked(const TouchInput &input,bool cancelForPause,bool *injectedOut=nullptr)
+{
+    static int g_pressInjectLogs=0;
+    static int g_dupeDownLogs=0;
+    static int g_dupeRecoverLogs=0;
     // Recheck after taking the lock: a UI event may have passed the outer
     // ready check immediately before the owner thread began pausing.
-    if(!cancelForPause&&!g_inputReady.load(std::memory_order_acquire))return;
+    if(!cancelForPause&&!g_inputReady.load(std::memory_order_acquire))return false;
     bool existed=g_activeTouches.count(input.id)!=0;
-    if(input.action!=0 && input.action!=3 && !existed)return;
-    if(input.action==3 && g_activeTouches.empty())return;
+    if(input.action!=0 && input.action!=3 && !existed)return false;
+    if(input.action==3 && g_activeTouches.empty())return false;
+    if(input.action==0 && existed){
+        const TouchPoint &held=g_activeTouches[input.id];
+        const float dx=held.x-input.x,dy=held.y-input.y;
+        /*
+         * A second Down for an id the engine already holds is normally ArkUI recycling a lifted finger's
+         * id, and injecting it would restart that pointer - so it is dropped, and the position refreshed.
+         * But when the two positions are far apart this is a *different finger* on a recycled id whose
+         * lift never reached us; dropping its Down would leave that finger dead for the whole gesture,
+         * which is exactly what a fast multi-finger landing looks like. Recover by lifting the stale
+         * pointer first, then pressing the new one.
+         */
+        if(dx*dx+dy*dy>3600.0f && g_optDupeRecover.load(std::memory_order_relaxed)){
+            if(g_dupeRecoverLogs<12){
+                ++g_dupeRecoverLogs;
+                Emit("TOUCH_DUPE_RECOVER id=%d from=%.1f,%.1f to=%.1f,%.1f held=%d",
+                     input.id,held.x,held.y,input.x,input.y,(int)g_activeTouches.size());
+            }
+            SubmitTouchLocked({1,input.id,held.x,held.y,input.sourceNs,input.entryNs},false);
+        } else {
+            if(g_dupeDownLogs<12){
+                ++g_dupeDownLogs;
+                Emit("TOUCH_DUPE_DOWN id=%d x=%.1f y=%.1f heldX=%.1f heldY=%.1f held=%d",
+                     input.id,input.x,input.y,held.x,held.y,(int)g_activeTouches.size());
+            }
+            g_activeTouches[input.id]={input.id,input.x,input.y};
+            return false;
+        }
+    }
     int64_t time=(input.sourceNs>0?input.sourceNs:input.entryNs)/1000000;
+    /*
+     * Move shaping, both switchable from the options sheet:
+     *  - jitter: a finger resting still still reports a pixel of wander, and every one of those costs
+     *    an injection the engine has to chew on; anything under ~1.2 px is dropped as noise.
+     *  - predict: the sample describes where the finger *was* when the panel scanned, while the frame
+     *    it lands in is drawn one frame later; extrapolating along the measured velocity by one frame
+     *    cancels most of that visual lag. Capped, so a flick cannot overshoot into a note it missed.
+     */
+    /*
+     * The last raw sample per finger lives in a fixed table instead of a std::map: ids are small
+     * integers, and a map node was one malloc and one free for every touchdown and every lift, on the
+     * thread that is trying to keep a 144 Hz song fed.
+     */
+    struct ShapedSlot { bool valid=false; float x=0,y=0; int64_t ns=0; };
+    static ShapedSlot g_shapedSamples[32];
+    ShapedSlot *prev=(input.id>=0&&input.id<32)?&g_shapedSamples[input.id]:nullptr;
+    float ix=input.x,iy=input.y;
+    if(input.action==2){
+        if(g_optJitter.load(std::memory_order_relaxed) && prev && prev->valid){
+            const float jx=ix-prev->x,jy=iy-prev->y;
+            if(jx*jx+jy*jy<1.44f){
+                g_activeTouches[input.id]={input.id,ix,iy};
+                return false;
+            }
+        }
+        if(g_optPredict.load(std::memory_order_relaxed) && prev && prev->valid){
+            const int64_t dt=input.entryNs-prev->ns;
+            if(dt>1000000LL && dt<25000000LL){
+                const float vx=(ix-prev->x)/(float)dt,vy=(iy-prev->y)/(float)dt;
+                const float ahead=(float)std::min<int64_t>(dt,7000000LL);
+                const float sx=vx*ahead,sy=vy*ahead;
+                const float d2=sx*sx+sy*sy;
+                if(d2<=36.0f){ix+=sx;iy+=sy;}                       /* <=6 px: use as measured */
+                else{const float k=6.0f/std::sqrt(d2);ix+=sx*k;iy+=sy*k;}
+            }
+        }
+        if(prev){prev->valid=true;prev->x=input.x;prev->y=input.y;prev->ns=input.entryNs;}
+    } else if(input.action==0){
+        if(prev){prev->valid=true;prev->x=input.x;prev->y=input.y;prev->ns=input.entryNs;}
+    } else if(input.action==1 || input.action==3){
+        if(prev)prev->valid=false;
+    }
     if(input.action==0 && g_activeTouches.empty())g_touchDownTime=time;
-    if(input.action!=3 || existed)g_activeTouches[input.id]={input.id,input.x,input.y};
+    if(input.action!=3 || existed)g_activeTouches[input.id]={input.id,ix,iy};
+    if(injectedOut)*injectedOut=true;
     auto *event=NewObject("android/view/MotionEvent");
     int changed=0;float scaleX=1,scaleY=1;ReaGetTouchBufferScale(&scaleX,&scaleY);
+    event->touchPoints.reserve(g_activeTouches.size());
     for(const auto &point:g_activeTouches){
         if(point.first==input.id)changed=event->touchPoints.size();
         event->touchPoints.push_back({point.second.id,point.second.x*scaleX,point.second.y*scaleY});
@@ -3591,15 +3853,51 @@ static void SubmitTouch(const TouchInput &input,bool cancelForPause=false)
     if(action==0 && g_activeTouches.size()>1)action=5|(changed<<8);
     if(action==1 && g_activeTouches.size()>1)action=6|(changed<<8);
     event->ints["action"]=action;event->ints["getEventTime"]=time;event->ints["getDownTime"]=g_touchDownTime;
+    const int64_t injectStart = MonotonicNs();
     unsigned char accepted=((unsigned char (*)(void *,void *,void *,int))g_inputInject)(&g_env,g_inputPlayer,event,0);
-    int64_t done=MonotonicNs();
+    const int64_t done = MonotonicNs();
+    /*
+     * Every non-move injection inside a burst is logged, with what the engine actually read out of it
+     * (action / pointer count / pointer id / coordinates). Between the two ends of this path - what the
+     * platform delivered and what the engine asked about - a missing press has nowhere left to hide.
+     */
+    static int64_t g_lastPressNs=0;
+    const bool tracePress = action != 2 && ReaJniTraceState();
+    const bool burst = g_lastPressNs > 0 && done - g_lastPressNs < 20000000LL;
+    if (tracePress) g_lastPressNs = done;
+    if (tracePress && g_pressInjectLogs < 300 && (burst || g_activeTouches.size() >= 3)) {
+        ++g_pressInjectLogs;
+        std::string list;
+        for(const auto &point:g_activeTouches){
+            if(!list.empty())list+=",";
+            list+=std::to_string(point.first);
+        }
+        Emit("TOUCH_PRESS action=%d changedIndex=%d id=%d held=%d ids=[%s] time_ms=%lld accepted=%d reads=act%d pc%d id%d xy%d",
+             action,changed,input.id,(int)g_activeTouches.size(),list.c_str(),(long long)time,(int)accepted,
+             (int)event->ints["probeAct"],(int)event->ints["probePc"],(int)event->ints["probeId"],(int)event->ints["probeX"]);
+    }
     if(input.action==1)g_activeTouches.erase(input.id);
     if(input.action==3)g_activeTouches.clear();
-    std::lock_guard<std::mutex> metricsLock(g_touchMetricsMutex);
-    auto &m=g_touchMetrics;++m.count;++m.lastSequence;if(!accepted)++m.rejected;
-    m.lastSource=input.sourceNs;m.lastEntry=input.entryNs;m.lastDone=done;m.active=(int)g_activeTouches.size();
-    if(input.sourceNs>0){int64_t age=input.entryNs-input.sourceNs;++m.validSource;m.sourceSum+=age;m.sourceMax=std::max(m.sourceMax,age);}
-    int64_t duration=done-input.entryNs;m.injectSum+=duration;m.injectMax=std::max(m.injectMax,duration);
+    const int64_t duration = done - injectStart;
+    /*
+     * A long injection is the one part of the path that used to stall the caller; now it only delays
+     * the queue behind it. Keep the worst offenders visible so a remaining hiccup can be attributed.
+     */
+    if(duration>15000000LL){
+        static int stallLogs=0;
+        if(stallLogs<6){
+            ++stallLogs;
+            Emit("INJECT_STALL ms=%.3f before_inject_ms=%.3f action=%d changedId=%d held=%d",
+                 duration/1e6,(injectStart-input.entryNs)/1e6,input.action,input.id,(int)g_activeTouches.size());
+        }
+    }
+    return accepted!=0;
+}
+
+static void SubmitTouch(const TouchInput &input,bool cancelForPause=false)
+{
+    std::lock_guard<std::mutex> lock(g_touchStateMutex);
+    SubmitTouchLocked(input,cancelForPause);
 }
 static void QueueUnityJob(FakeObject *job,bool inlineOnOwner)
 {
@@ -3618,6 +3916,24 @@ extern "C" void ReaLogUnityJobs(){
     std::lock_guard<std::mutex> lock(g_unityJobsMutex);
     Emit("UNITY_JOB_STATE pending=%zu",g_unityJobs.size());
 }
+/* Apply the latest sample for each held pointer and timestamp the MOVE with the newest one. */
+static bool ApplyMoveBatch(const TouchInput *moves, size_t count)
+{
+    std::lock_guard<std::mutex> lock(g_touchStateMutex);
+    if (!g_inputReady.load(std::memory_order_acquire)) return false;
+    const TouchInput *changed = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        const TouchInput &move = moves[i];
+        auto held = g_activeTouches.find(move.id);
+        if (held == g_activeTouches.end()) continue;
+        held->second.x = move.x;
+        held->second.y = move.y;
+        if (!changed || move.entryNs >= changed->entryNs) changed = &move;
+    }
+    bool injected = false;
+    if (changed) SubmitTouchLocked(*changed, false, &injected);
+    return injected;
+}
 struct UnityHostStart {
     FakeObject *player;
     FakeObject *surface;
@@ -3629,6 +3945,10 @@ struct UnityHostStart {
     void *inject;
     void *pause;
 };
+/* Frame pacing reported to the UI. Updated once a second from the render loop. */
+static std::atomic<uint32_t> g_frameRate{0};
+static std::atomic<uint64_t> g_frameCount{0};
+
 static void *UnityHostBody(void *raw)
 {
     std::unique_ptr<UnityHostStart> start(static_cast<UnityHostStart *>(raw));
@@ -3636,8 +3956,11 @@ static void *UnityHostBody(void *raw)
     Emit("UNITY_HOST started tid=%d initJni kept on UI thread",(int)syscall(SYS_gettid));
     g_frameThread=pthread_self();g_frameThreadValid=true;
     StartFaultWatchdog();StartHangWatchdog();
-    bool running=false,everResumed=false;
+    bool running=false,everResumed=false,seenFocus=true;
     uint64_t frame=0,seenPauseEpoch=0,boundEpoch=0;
+    uint64_t fpsWindowStart=MonotonicNs();uint32_t fpsWindowFrames=0;
+    /* Frame pacing state, see FRAME_HITCH below. Plain locals: only this thread reads them. */
+    int64_t lastIterStart=0;double frameBaseMs=-1;int64_t hitchMaxNs=0;uint64_t hitchTotal=0;int hitchLogs=0;
     std::shared_ptr<ReaNativeSurface> bound;
     auto focus=[&](bool value){if(start->focus)((void (*)(void *,void *,unsigned char))start->focus)(&g_env,start->player,value?1:0);};
     auto resume=[&]{if(start->resume)((void (*)(void *,void *))start->resume)(&g_env,start->player);};
@@ -3647,6 +3970,7 @@ static void *UnityHostBody(void *raw)
         auto state=ReaReadLifecycle();
         if(running&&(!state.foreground||!state.surface||state.pauseEpoch!=seenPauseEpoch||state.surfaceEpoch!=boundEpoch)) {
             g_inputReady.store(false,std::memory_order_release);
+            g_frameRate.store(0,std::memory_order_relaxed);
             SubmitTouch({3,0,0,0,0,MonotonicNs()},true);
             focus(false);
             Emit("LIFECYCLE pause begin frame=%llu epoch=%llu tid=%d",(unsigned long long)frame,(unsigned long long)state.pauseEpoch,(int)syscall(SYS_gettid));
@@ -3655,6 +3979,13 @@ static void *UnityHostBody(void *raw)
             Emit("LIFECYCLE pause done quit=%u ms=%.3f",(unsigned)quit,(MonotonicNs()-before)/1e6);
             running=false;
             if(quit){ReaRequestPlayerExit("nativePause(true)");break;}
+        }
+        // Foreground window focus, independent of pause: an ArkUI sheet or any other overlay that
+        // takes the window focus reaches the engine exactly as Android's onWindowFocusChanged does.
+        if(running&&state.focused!=seenFocus) {
+            seenFocus=state.focused;
+            focus(seenFocus);
+            Emit("LIFECYCLE focus=%d frame=%llu",seenFocus?1:0,(unsigned long long)frame);
         }
         seenPauseEpoch=state.pauseEpoch;
         if(bound&&(!state.surface||state.surfaceEpoch!=boundEpoch)) {
@@ -3676,7 +4007,9 @@ static void *UnityHostBody(void *raw)
                 gfx(start->surface);surfaceChanged();
             }
             if(!first){resume();focus(true);}
-            everResumed=true;running=true;
+            everResumed=true;running=true;seenFocus=true;
+            /* A pause is not a dropped frame: restart the pacing measurement on the first frame back. */
+            lastIterStart=0;
             g_inputReady.store(frame>=4&&start->inject,std::memory_order_release);
             Emit("LIFECYCLE resume done frame=%llu surface=%llu tid=%d",(unsigned long long)frame,(unsigned long long)boundEpoch,(int)syscall(SYS_gettid));
         } else if(running&&bound&&state.surface&&(bound->width!=state.surface->width||bound->height!=state.surface->height)) {
@@ -3690,24 +4023,87 @@ static void *UnityHostBody(void *raw)
         ReaSdkDrainReplies();
         DrainKeyboard(start->player);
         DrainNativeDialogs();
-        if(!running){ReaWaitLifecycle(state.serial,20);continue;}
+        if(!running){lastIterStart=0;ReaWaitLifecycle(state.serial,20);continue;}
         auto latest=ReaReadLifecycle();
-        if(!latest.foreground||!latest.surface||latest.pauseEpoch!=seenPauseEpoch||latest.surfaceEpoch!=boundEpoch)continue;
-        TouchMetrics inputBeforeFrame=TouchSnapshot();
+        if(!latest.foreground||!latest.surface||latest.pauseEpoch!=seenPauseEpoch||latest.surfaceEpoch!=boundEpoch){lastIterStart=0;continue;}
+        /*
+         * Frame pacing, measured start-to-start so it includes everything this loop does between two
+         * engine frames. The baseline is an exponential average of the recent frame interval, which
+         * tracks the rate the engine is actually locked to (60 Hz in song, 120/144 on menus) instead of
+         * a hard-coded assumption, and a hitch is a frame that misses it by more than a third. Logging
+         * is capped, so a smooth run produces exactly nothing and a stuttering run produces a bounded,
+         * attributable list. Nothing here allocates.
+         */
+        const int64_t iterStart=MonotonicNs();
+        if(lastIterStart>0 && frame>30){
+            const double dtMs=(double)(iterStart-lastIterStart)/1e6;
+            if(frameBaseMs<0){frameBaseMs=dtMs;}
+            else{
+                frameBaseMs+=(dtMs-frameBaseMs)*0.05;
+                if(dtMs>frameBaseMs*1.35+0.5){
+                    ++hitchTotal;
+                    if((int64_t)(dtMs*1e6)>hitchMaxNs)hitchMaxNs=(int64_t)(dtMs*1e6);
+                    if(hitchLogs<60){
+                        ++hitchLogs;
+                        Emit("FRAME_HITCH dt_ms=%.2f base_ms=%.2f over_ms=%.2f frame=%llu",
+                             dtMs,frameBaseMs,dtMs-frameBaseMs,(unsigned long long)frame);
+                    }
+                }
+            }
+        }
+        lastIterStart=iterStart;
         auto begin=std::chrono::steady_clock::now();
         g_frameSerial=frame;g_frameInProgress=true;g_hangReported=false;
+        /*
+         * Both edges of the call, so a hang reads as an ENTER with no RETURN rather than as silence.
+         * Without the RETURN line we could not tell "the engine is stuck inside" from "the loop left".
+         */
+        const bool traceFrame=g_jniTraceAll.load(std::memory_order_relaxed);
+        if(traceFrame)Emit("RENDER_ENTER frame=%llu",(unsigned long long)frame);
+        const int64_t renderBegin=MonotonicNs();
+        g_frameStartNs.store(renderBegin,std::memory_order_relaxed);
         unsigned char more=((unsigned char (*)(void *,void *))start->render)(&g_env,start->player);
-        RecordTouchFrame(inputBeforeFrame,MonotonicNs());
-        if(frame>=1200&&frame%1200==0)ReaLogEntryState();
-        if(frame==3 && start->inject){g_inputPlayer=start->player;g_inputInject=start->inject;g_inputReady.store(true,std::memory_order_release);Emit("TOUCH_DIRECT ready; UI-thread JNI injection, original event timestamps");}
+        g_frameStartNs.store(-1,std::memory_order_relaxed);
+        const int64_t renderNs=MonotonicNs()-renderBegin;
+        if(traceFrame)Emit("RENDER_RETURN frame=%llu ms=%lld",(unsigned long long)frame,
+            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-begin).count());
+        /* Frames per second, sampled over a one second window of actual nativeRender calls. */
+        g_frameCount.fetch_add(1,std::memory_order_relaxed);
+        ++fpsWindowFrames;
+        {
+            uint64_t fpsNow=MonotonicNs(),fpsElapsed=fpsNow-fpsWindowStart;
+            if(fpsElapsed>=1000000000ULL) {
+                g_frameRate.store((uint32_t)((uint64_t)fpsWindowFrames*1000000000ULL/fpsElapsed),std::memory_order_relaxed);
+                fpsWindowFrames=0;fpsWindowStart=fpsNow;
+            }
+        }
+        /*
+         * The il2cpp entry-state walk (ReaLogEntryState) used to run here every 1200 frames. It reflects
+         * into the managed runtime - domain, assemblies, class lookup, several property invokes and a
+         * dozen hilog lines - on the render thread, once every ten to twenty seconds of play: a
+         * guaranteed dropped frame at a regular interval. It was a bring-up diagnostic and is gone.
+         */
+        if(frame==3 && start->inject){g_inputPlayer=start->player;g_inputInject=start->inject;g_inputReady.store(true,std::memory_order_release);Emit("TOUCH_DIRECT ready; worker-thread JNI injection, move interval 4 ms");}
+        if(frame>0 && frame%3600==0 && hitchTotal>0)Emit("FRAME_HITCH_SUM frames=%llu hitches=%llu max_ms=%.1f base_ms=%.2f",
+            (unsigned long long)frame,(unsigned long long)hitchTotal,(double)hitchMaxNs/1e6,frameBaseMs);
         g_frameInProgress=false;
-        if (frame<5 || frame%120==0 || !more) Emit("UNITY_HOST nativeRender frame=%llu result=%u tid=%d",(unsigned long long)frame,(unsigned)more,(int)syscall(SYS_gettid));
+        /*
+         * A periodic UNITY_HOST line used to fire every 120 frames - one blocking hilog write per second
+         * on the render thread for no information. Only the first frames and the final one still speak.
+         */
+        if (frame<5 || !more) Emit("UNITY_HOST nativeRender frame=%llu result=%u tid=%d",(unsigned long long)frame,(unsigned)more,(int)syscall(SYS_gettid));
         if (!more) {
             // Original UnityPlayer T0.java: nativeRender(false) calls finish().
             ReaRequestPlayerExit("nativeRender(false)");break;
         }
-        // The original engine/Choreographer owns its frame limit. Do not add a second 16ms gate.
-        usleep(1000);
+        /*
+         * No sleep between frames. v9 added a conditional 1 ms sleep on "cheap" frames to stop the loop
+         * from spinning; on a menu that runs at 120 Hz a frame is 8.3 ms, so the "cheap" branch fired
+         * exactly there and pushed the next nativeRender 1 ms past the vblank it was meant to hit. The
+         * engine owns its own frame limit and blocks inside nativeRender, so the loop is left as the
+         * upstream code had it: call again immediately.
+         */
+        (void)renderNs;
         ++frame;
     }
     g_inputReady.store(false,std::memory_order_release);
@@ -3717,20 +4113,364 @@ static void *UnityHostBody(void *raw)
 }
 }
 
+extern "C" void ReaFrameStats(uint32_t *fps, unsigned long long *frames)
+{
+    if (fps) *fps = g_frameRate.load(std::memory_order_relaxed);
+    if (frames) *frames = (unsigned long long)g_frameCount.load(std::memory_order_relaxed);
+}
+
+/*
+ * Frame health for the page: which frame the engine is on, how long the frame it is inside has been
+ * running, and how many frames have completed since start. 0 stuck means no frame is in flight right
+ * now (paused, surface gone, engine not started), which is exactly the case that must never be
+ * mistaken for a hang. `frames` lets the page keep its restart watchdog disarmed until the engine has
+ * produced a first frame: a first frame that spends a long time loading assets is normal start-up, not
+ * a deadlock, and restarting there looks like "the app restarted itself after import".
+ */
+extern "C" void ReaFrameHealth(unsigned long long *serial, unsigned int *stuckMs, unsigned long long *frames)
+{
+    if (serial) *serial = (unsigned long long)g_frameSerial.load(std::memory_order_relaxed);
+    if (frames) *frames = (unsigned long long)g_frameCount.load(std::memory_order_relaxed);
+    if (!stuckMs) return;
+    const int64_t started = g_frameStartNs.load(std::memory_order_relaxed);
+    if (started < 0) { *stuckMs = 0; return; }
+    const int64_t elapsedMs = (MonotonicNs() - started) / 1000000;
+    *stuckMs = elapsedMs > 0 ? (unsigned int)elapsedMs : 1;
+}
+
+static constexpr std::chrono::milliseconds kMoveInterval{4};
+
+/* Same finger ceiling the platform reports; the snapshot arrays are bounded by it. */
+static const int kMaxTouchPoints = 10;
+/* Serialises one snapshot's diff+inject against the other producers (interceptor, ArkTS fallback). */
+static std::mutex g_touchSyncMutex;
+static int g_snapshotLogs = 0;
+
+/*
+ * Producers stamp in whatever clock they have: nanoseconds since boot from XComponent and the
+ * interceptor, or the ArkUI timestamp. Try the process clock first, then the boot clock, and drop a
+ * stamp that fits neither rather than handing the engine a nonsense event time.
+ */
+static int64_t NormalizeTouchStamp(double sourceTimestamp,int64_t entry)
+{
+    if(!std::isfinite(sourceTimestamp) || sourceTimestamp<=0 || sourceTimestamp>=9e18)return 0;
+    int64_t stamp=(int64_t)sourceTimestamp,age=entry-stamp;
+    if(age>=0 && age<60000000000LL)return stamp;
+    timespec boot;clock_gettime(CLOCK_BOOTTIME,&boot);
+    int64_t bootAge=(int64_t)boot.tv_sec*1000000000LL+boot.tv_nsec-stamp;
+    if(bootAge>=0 && bootAge<60000000000LL)return entry-bootAge;
+    return 0;
+}
+
+/*
+ * Injection worker.
+ *
+ * Both producers are system callbacks: the exclusive-touch interceptor runs on the multimodal input
+ * thread and the XComponent callback on the ArkUI thread. The platform wants those callbacks back
+ * fast, but injecting into the engine means a JNI call into Unity that occasionally costs tens of
+ * milliseconds (the measured worst case was 55 ms). Doing that work inline made every touch arrive
+ * during such a stall inherit it - felt exactly like a dropped touch, and it delays the next system
+ * callback too.
+ *
+ * So the producers only stamp and enqueue; one dedicated thread applies the queue strictly in order.
+ * Order is the contract with the engine: allow/pointer actions must arrive in the order the fingers
+ * produced them, so a single FIFO queue is what keeps the replay honest.
+ */
+struct TouchJob {
+    int kind;                  /* 0 = one pointer event, 1 = whole-frame snapshot */
+    int action;
+    int id;                    /* kind 0: pointer id */
+    float x,y;                 /* kind 0: pointer position */
+    int changedId;             /* kind 1: the frame's changed pointer */
+    double changedX,changedY;
+    int count;
+    int ids[kMaxTouchPoints];
+    double xs[kMaxTouchPoints],ys[kMaxTouchPoints];
+    int64_t source,entry;      /* source stamp, and the time this job was queued */
+};
+
+static const size_t kTouchJobQueue=1024;
+static std::deque<TouchJob> g_touchJobs;
+static std::mutex g_touchJobMutex;
+static std::condition_variable g_touchJobSignal;
+static std::atomic<bool> g_touchJobRun{false};
+static std::atomic<uint64_t> g_touchJobApplied{0},g_touchJobDropped{0};
+static std::atomic<int64_t> g_touchJobMaxWait{0};
+
+static void *TouchJobBody(void *);
+static void ApplySnapshotJob(const TouchJob &job);
+
+static void EnsureTouchJobThread()
+{
+    static std::mutex startMutex;
+    std::lock_guard<std::mutex> lock(startMutex);
+    if(g_touchJobRun.load())return;
+    g_touchJobRun.store(true);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+    pthread_t thread{};
+    int created=pthread_create(&thread,&attr,TouchJobBody,nullptr);
+    pthread_attr_destroy(&attr);
+    if(created!=0){
+        g_touchJobRun.store(false);
+        Emit("TOUCH_INJECT_THREAD_FAIL result=%d",created);
+    }
+}
+
+static void EnqueueTouchJob(const TouchJob &job)
+{
+    EnsureTouchJobThread();
+    {
+        std::lock_guard<std::mutex> lock(g_touchJobMutex);
+        if(g_touchJobs.size()>=kTouchJobQueue){++g_touchJobDropped;return;}
+        g_touchJobs.push_back(job);
+    }
+    g_touchJobSignal.notify_one();
+}
+
 extern "C" void ReaQueueTouch(int action,int id,double x,double y,double sourceTimestamp)
 {
     if(action<0 || action>3 || id<0 || !std::isfinite(x) || !std::isfinite(y) || !g_inputReady.load(std::memory_order_acquire))return;
-    int64_t entry=MonotonicNs(),source=0;
-    if(std::isfinite(sourceTimestamp) && sourceTimestamp>0 && sourceTimestamp<9e18){
-        int64_t stamp=(int64_t)sourceTimestamp,age=entry-stamp;
-        if(age>=0 && age<60000000000LL)source=stamp;
-        else {
-            timespec boot;clock_gettime(CLOCK_BOOTTIME,&boot);
-            int64_t bootAge=(int64_t)boot.tv_sec*1000000000LL+boot.tv_nsec-stamp;
-            if(bootAge>=0 && bootAge<60000000000LL)source=entry-bootAge;
+    TouchJob job{};
+    job.kind=0;job.action=action;job.id=id;job.x=(float)x;job.y=(float)y;
+    job.entry=MonotonicNs();
+    job.source=NormalizeTouchStamp(sourceTimestamp,job.entry);
+    EnqueueTouchJob(job);
+}
+
+/*
+ * Whole-frame touch synchronisation.
+ *
+ * ArkUI runs at most one touch callback per frame, and when a frame carries several touch events it
+ * hands over only the last one - the others become historical points. A producer that forwards just
+ * that event's changed pointer therefore never delivers a second finger's Down, and SubmitTouch then
+ * drops every later Move/Up for an id it never saw pressed: that finger is dead for the whole gesture.
+ * The mirror case is worse: a release lost this way leaves the id in g_activeTouches, so the last real
+ * finger's lift is turned into POINTER_UP and Unity keeps it held - taps stop registering.
+ *
+ * So this entry point takes the complete pressed set instead of one change at a time, reconciles it
+ * against what the engine holds, and replays the difference in Android's order: released pointers
+ * first (POINTER_UP, or UP for the last one), then new ones (POINTER_DOWN, or DOWN for the first), then
+ * at most one MOVE carrying every pointer at its current position. Each injected event then restates
+ * the full truth, so no phantom or missing pointer can accumulate.
+ */
+static void ApplySnapshot(int action,int changedId,double changedX,double changedY,
+                          const int *ids,const double *xs,const double *ys,int count,
+                          int64_t source,int64_t entry)
+{
+    if(action<0 || action>3 || !g_inputReady.load(std::memory_order_acquire))return;
+    if(count<0)count=0;
+    if(count>kMaxTouchPoints)count=kMaxTouchPoints;
+
+    std::map<int,TouchPoint> wanted;
+    if(ids && xs && ys){
+        for(int i=0;i<count;++i){
+            const int id=ids[i];
+            if(id<0)continue;
+            if(!std::isfinite(xs[i]) || !std::isfinite(ys[i]))continue;
+            wanted[id]=TouchPoint{id,(float)xs[i],(float)ys[i]};
         }
     }
-    SubmitTouch({action,id,(float)x,(float)y,source,entry});
+    if(changedId>=0){
+        if(action==1){
+            /* Taps whose lift is still inside the array (isPressed not populated) must go, not linger. */
+            wanted.erase(changedId);
+        } else if(action==0 && wanted.find(changedId)==wanted.end() &&
+                  std::isfinite(changedX) && std::isfinite(changedY)){
+            /* A platform that leaves the point array empty still tells us who just went down. */
+            wanted[changedId]=TouchPoint{changedId,(float)changedX,(float)changedY};
+        }
+    }
+
+    std::lock_guard<std::mutex> sync(g_touchSyncMutex);
+    std::lock_guard<std::mutex> lock(g_touchStateMutex);
+    if(action==3){
+        SubmitTouchLocked({3,0,0,0,source,entry},false);
+        if(g_snapshotLogs<8){++g_snapshotLogs;Emit("TOUCH_SNAPSHOT type=3 points=0 added=0 removed=0 down=0");}
+        return;
+    }
+
+    std::vector<int> gone;
+    /*
+     * A pointer that vanishes from a snapshot without the platform saying it was released is a
+     * *missing sample*, not necessarily a finger leaving the screen. One incomplete frame used to be
+     * enough to inject an UP for it - and an UP ends the gesture: a finger sliding inside a hold note
+     * read as the hold dropping, with no way to come back until it lifts and lands again. Require two
+     * consecutive absent snapshots before believing it. A real lift is announced by the platform
+     * (action==1 for that pointer), so it is still injected immediately.
+     */
+    static std::map<int,int> g_missingStreak;
+    for(const auto &held:g_activeTouches){
+        if(wanted.find(held.first)!=wanted.end())continue;
+        const bool explicitLift=(action==1 && held.first==changedId);
+        if(explicitLift){gone.push_back(held.first);continue;}
+        if(++g_missingStreak[held.first]>=2)gone.push_back(held.first);
+    }
+    int removed=0,added=0;
+    for(int id:gone){
+        auto held=g_activeTouches.find(id);
+        if(held==g_activeTouches.end())continue;
+        SubmitTouchLocked({1,id,held->second.x,held->second.y,source,entry},false);
+        ++removed;
+        g_missingStreak.erase(id);
+    }
+    for(const auto &point:wanted){
+        g_missingStreak.erase(point.first);
+        if(g_activeTouches.find(point.first)!=g_activeTouches.end())continue;
+        SubmitTouchLocked({0,point.first,point.second.x,point.second.y,source,entry},false);
+        ++added;
+    }
+
+    /*
+     * Every held pointer is moved to the snapshot position before anything is injected: only one MOVE
+     * can be sent per frame, so a finger that did not trigger it must not be left a frame behind.
+     */
+    bool moved=action==2;
+    for(const auto &point:wanted){
+        auto held=g_activeTouches.find(point.first);
+        if(held==g_activeTouches.end())continue;
+        if(std::fabs(held->second.x-point.second.x)>0.5f || std::fabs(held->second.y-point.second.y)>0.5f)moved=true;
+        held->second.x=point.second.x;held->second.y=point.second.y;
+    }
+    if(moved && !wanted.empty()){
+        const auto first=wanted.begin();
+        SubmitTouchLocked({2,first->first,first->second.x,first->second.y,source,entry},false);
+    }
+    if(g_snapshotLogs<16){
+        ++g_snapshotLogs;
+        std::string list;
+        for(const auto &point:wanted){
+            if(!list.empty())list+=",";
+            list+=std::to_string(point.first);
+        }
+        Emit("TOUCH_SNAPSHOT type=%d points=%d added=%d removed=%d down=%d ids=[%s]",
+             action,(int)wanted.size(),added,removed,(int)g_activeTouches.size(),list.c_str());
+    }
+    /*
+     * If a producer renumbers fingers every frame - ids that are really indices come back as 0..n-1 each
+     * event - the diff turns every frame into a full set of lifts plus presses. That reads exactly like
+     * dropped touches, so keep a counter that tells the two apart in a log.
+     */
+    if(added==removed && added>0){
+        static int churnLogs=0;
+        if(churnLogs<4){
+            ++churnLogs;
+            Emit("TOUCH_ID_CHURN added=%d removed=%d points=%d type=%d",added,removed,(int)wanted.size(),action);
+        }
+    }
+}
+
+static void ApplySnapshotJob(const TouchJob &job)
+{
+    ApplySnapshot(job.action,job.changedId,job.changedX,job.changedY,
+                  job.ids,job.xs,job.ys,job.count,job.source,job.entry);
+}
+
+static void *TouchJobBody(void *)
+{
+    pthread_setname_np(pthread_self(),"ReaTouchInject");
+    int64_t lastLogNs=0;
+    int queueLogs=0;
+    using Clock = std::chrono::steady_clock;
+    auto nextMoveAt = Clock::time_point::min();
+    for(;;){
+        TouchJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_touchJobMutex);
+            while(g_touchJobs.empty() && g_touchJobRun.load()){
+                /* A timed wait, so a stop request is seen without needing a notify. */
+                g_touchJobSignal.wait_for(lock,std::chrono::milliseconds(100));
+            }
+            if(g_touchJobs.empty()){
+                if(!g_touchJobRun.load())break;
+                continue;
+            }
+            job=g_touchJobs.front();
+            g_touchJobs.pop_front();
+        }
+        {
+            const int64_t wait=MonotonicNs()-job.entry;
+            int64_t seen=g_touchJobMaxWait.load(std::memory_order_relaxed);
+            while(wait>seen && !g_touchJobMaxWait.compare_exchange_weak(seen,wait,std::memory_order_relaxed)){}
+        }
+        if (job.kind == 0 && job.action == 2 && g_optCoalesce.load(std::memory_order_relaxed)) {
+            TouchInput moves[kMaxTouchPoints]{{2, job.id, job.x, job.y, job.source, job.entry}};
+            size_t count = 1;
+            {
+                std::unique_lock<std::mutex> lock(g_touchJobMutex);
+                for (;;) {
+                    // The fixed deadline also groups samples that arrive while the queue is empty.
+                    // An edge or snapshot at the head flushes moves before it is processed.
+                    if (g_touchJobs.empty() &&
+                        (Clock::now() >= nextMoveAt || !g_touchJobSignal.wait_until(lock, nextMoveAt, [] {
+                            return !g_touchJobs.empty() || !g_touchJobRun.load();
+                        }))) break;
+                    if (g_touchJobs.empty()) break;
+                    const TouchJob &next = g_touchJobs.front();
+                    if (next.kind != 0 || next.action != 2) break;
+                    size_t slot = 0;
+                    while (slot < count && moves[slot].id != next.id) ++slot;
+                    if (slot == kMaxTouchPoints) break;
+                    if (slot == count) ++count;
+                    moves[slot] = {2, next.id, next.x, next.y, next.source, next.entry};
+                    g_touchJobs.pop_front();
+                }
+            }
+            const auto injectAt = Clock::now();
+            if (ApplyMoveBatch(moves, count)) nextMoveAt = injectAt + kMoveInterval;
+            g_touchJobApplied.fetch_add(1,std::memory_order_relaxed);
+        } else {
+            nextMoveAt = Clock::time_point::min();
+            if (job.kind == 0) {
+                SubmitTouch({job.action, job.id, job.x, job.y, job.source, job.entry});
+            } else {
+                ApplySnapshotJob(job);
+            }
+            g_touchJobApplied.fetch_add(1,std::memory_order_relaxed);
+        }
+
+        const int64_t now=MonotonicNs();
+        /*
+         * The four line queue summary used to print every two seconds of play, on the one thread whose
+         * whole job is to stay ahead of the finger. It now speaks only when the queue actually misbehaved
+         * (a dropped event, or a wait long enough to be felt), which is rare enough to keep.
+         */
+        if(now-lastLogNs>=2000000000LL){
+            lastLogNs=now;
+            const int64_t waited=g_touchJobMaxWait.exchange(0,std::memory_order_relaxed);
+            const uint64_t dropped=g_touchJobDropped.load(std::memory_order_relaxed);
+            if((dropped>0||waited>8000000LL)&&queueLogs<30){
+                ++queueLogs;
+                Emit("TOUCH_INJECT_QUEUE applied=%llu dropped=%llu maxWaitMs=%.3f",
+                     (unsigned long long)g_touchJobApplied.load(std::memory_order_relaxed),
+                     (unsigned long long)dropped,waited/1e6);
+            }
+        }
+    }
+    Emit("TOUCH_INJECT_THREAD exit");
+    return nullptr;
+}
+
+extern "C" void ReaQueueTouchSnapshot(int action,int changedId,double changedX,double changedY,
+                                      const int *ids,const double *xs,const double *ys,int count,double sourceTimestamp)
+{
+    if(action<0 || action>3 || !g_inputReady.load(std::memory_order_acquire))return;
+    TouchJob job{};
+    job.kind=1;
+    job.action=action;
+    job.changedId=changedId;
+    job.changedX=changedX;
+    job.changedY=changedY;
+    if(count<0)count=0;
+    if(count>kMaxTouchPoints)count=kMaxTouchPoints;
+    job.count=count;
+    if(ids && xs && ys){
+        for(int i=0;i<count;++i){job.ids[i]=ids[i];job.xs[i]=xs[i];job.ys[i]=ys[i];}
+    }
+    job.entry=MonotonicNs();
+    job.source=NormalizeTouchStamp(sourceTimestamp,job.entry);
+    EnqueueTouchJob(job);
 }
 
 extern "C" const char *ReaUnityProbe()

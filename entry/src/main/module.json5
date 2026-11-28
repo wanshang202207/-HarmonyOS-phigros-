@@ -30,7 +30,7 @@
         "description": "$string:EntryAbility_desc",
         "icon": "$media:icon",
         "label": "$string:EntryAbility_label",
-        "startWindowIcon": "$media:rea_start_blank",
+        "startWindowIcon": "$media:icon",
         "startWindowBackground": "$color:start_window_background",
         "orientation": "landscape",
         "exported": true,
@@ -69,6 +69,14 @@
     ],
     "requestPermissions": [
       { "name": "ohos.permission.GET_NETWORK_INFO" },
+      /*
+       * Fork note: upstream also declares ohos.permission.INTERCEPT_INPUT_EVENT here (exclusive
+       * touch). That permission is ACL-protected, so a HAP signed with an ordinary "automatically
+       * generated" DevEco debug profile cannot be installed at all with it declared
+       * (install failed due to grant request permissions failed / 9568289). It is removed for this
+       * fork; the runtime request in ProbePage then simply comes back denied and the exclusive-touch
+       * option stays inert, while the rest of the adapter is unaffected.
+       */
       {
         "name": "ohos.permission.INTERNET",
         "usedScene": {

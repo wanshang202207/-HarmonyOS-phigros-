@@ -1,17 +1,20 @@
 /**
- * In-game assistant panel (system-style layout).
+ * In-game assistant panel for this fork (system-style grid).
  *
- * Deliberately gesture-free: the only way in is the floating handle in the TOP-RIGHT corner.
- * No edge swipe, no two-finger hold — those collide with the system's own two-finger
- * screen recognition (识屏) and knuckle / screen-record gestures, which must keep reaching
- * the system untouched.
+ * Opens **only** from a small handle in the top-right corner: no edge swipe and no two-finger hold,
+ * so the system's own gestures (screen recognition, knuckle screenshot / screen record) and the
+ * upstream sheet's double-back shortcut keep working untouched.
+ *
+ * The refresh tile drives the real frame-rate request upstream added for the XComponent
+ * (OH_NativeXComponent_SetExpectedFrameRateRange), so it changes what the panel actually runs at,
+ * not just what the engine is told.
  */
 export interface AssistantActions {
   close: () => void;
   reapplyWindow: () => void;
   screenshot: () => void;
   quit: () => void;
-  cycleRefresh: () => void;
+  cycleFrameRate: () => void;
   cycleBrightness: () => void;
 }
 
@@ -20,7 +23,7 @@ export const EMPTY_ASSISTANT_ACTIONS: AssistantActions = {
   reapplyWindow: (): void => { },
   screenshot: (): void => { },
   quit: (): void => { },
-  cycleRefresh: (): void => { },
+  cycleFrameRate: (): void => { },
   cycleBrightness: (): void => { }
 };
 
@@ -32,8 +35,7 @@ const VALUE: string = '#6FE3C4';
 @Component
 export struct GameAssistant {
   @Link gameMode: boolean;
-  @Link backGuard: boolean;
-  @Link lockRefresh: number;
+  @Link frameHz: number;
   @Link panelBrightness: number;
   @Link status: string;
   @Prop actualRefresh: number;
@@ -63,7 +65,7 @@ export struct GameAssistant {
       Column({ space: 14 }) {
         Row({ space: 10 }) {
           Text('游戏助手').fontSize(21).fontColor(Color.White).fontWeight(FontWeight.Medium)
-          Text('Phigros · 4.0.1.2').fontSize(11).fontColor('#7D8A9C')
+          Text('Phigros · 4.1.0.1').fontSize(11).fontColor('#7D8A9C')
           Blank()
           Text(this.actualRefresh > 0 ? this.actualRefresh.toFixed(0) + ' Hz' : '— Hz')
             .fontSize(12).fontColor(VALUE)
@@ -75,21 +77,13 @@ export struct GameAssistant {
 
         Row({ space: 34 }) {
           Column({ space: 6 }) {
-            Text('⟳').fontSize(19).fontColor(this.lockRefresh > 0 ? '#0B1220' : '#E8EFF9')
+            Text('⟳').fontSize(19).fontColor(this.frameHz > 0 ? '#0B1220' : '#E8EFF9')
               .textAlign(TextAlign.Center).width(46).height(46).borderRadius(23)
-              .backgroundColor(this.lockRefresh > 0 ? TILE_ON : TILE_BG)
-            Text('锁刷新率').fontSize(12).fontColor(LABEL)
-            Text(this.lockRefresh > 0 ? '锁定 ' + this.lockRefresh + ' Hz' : '跟随系统')
+              .backgroundColor(this.frameHz > 0 ? TILE_ON : TILE_BG)
+            Text('帧率').fontSize(12).fontColor(LABEL)
+            Text(this.frameHz > 0 ? '请求 ' + this.frameHz + ' Hz' : '跟随系统')
               .fontSize(10).fontColor(VALUE)
-          }.onClick(() => this.actions.cycleRefresh())
-
-          Column({ space: 6 }) {
-            Text('✋').fontSize(19).fontColor(this.backGuard ? '#0B1220' : '#E8EFF9')
-              .textAlign(TextAlign.Center).width(46).height(46).borderRadius(23)
-              .backgroundColor(this.backGuard ? TILE_ON : TILE_BG)
-            Text('防误触').fontSize(12).fontColor(LABEL)
-            Text(this.backGuard ? '已屏蔽返回手势' : '已放行').fontSize(10).fontColor(VALUE)
-          }.onClick(() => { this.backGuard = !this.backGuard; })
+          }.onClick(() => this.actions.cycleFrameRate())
 
           Column({ space: 6 }) {
             Text('◉').fontSize(19).fontColor('#E8EFF9')
@@ -143,8 +137,8 @@ export struct GameAssistant {
         }
       }
       .padding(20)
-      .width('76%')
-      .constraintSize({ maxWidth: 940 })
+      .width('70%')
+      .constraintSize({ maxWidth: 900 })
       .backgroundColor('#F2151B25')
       .borderRadius(18)
     }
