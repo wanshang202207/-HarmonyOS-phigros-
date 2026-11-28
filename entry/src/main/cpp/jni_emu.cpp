@@ -4296,16 +4296,33 @@ static void ApplySnapshot(int action,int changedId,double changedX,double change
      * A pointer that vanishes from a snapshot without the platform saying it was released is a
      * *missing sample*, not necessarily a finger leaving the screen. One incomplete frame used to be
      * enough to inject an UP for it - and an UP ends the gesture: a finger sliding inside a hold note
-     * read as the hold dropping, with no way to come back until it lifts and lands again. Require two
-     * consecutive absent snapshots before believing it. A real lift is announced by the platform
-     * (action==1 for that pointer), so it is still injected immediately.
+     * read as the hold dropping, with no way to come back until it lifts and lands again.
+     *
+     * Fork change: the tolerance is time based instead of "two consecutive absent snapshots". Two
+     * frames is less than 20 ms at 120 Hz, which a single frame hitch already exceeds - and a hitch
+     * lands exactly when the player is mid-hold, so the old rule lifted fingers precisely when the
+     * pacing stuttered. 80 ms covers several frames at 60/120 Hz while staying far below the gap a
+     * real lift could leave (the platform announces those explicitly, action==1, and they are still
+     * injected immediately). Anything lifted by this timeout is logged, so a spurious lift can be
+     * attributed instead of guessed at.
      */
-    static std::map<int,int> g_missingStreak;
+    static std::map<int,int64_t> g_lastSeen;
+    static int g_timeoutLiftLogs=0;
+    const int64_t nowNs=MonotonicNs();
     for(const auto &held:g_activeTouches){
-        if(wanted.find(held.first)!=wanted.end())continue;
+        if(wanted.find(held.first)!=wanted.end()){g_lastSeen[held.first]=nowNs;continue;}
         const bool explicitLift=(action==1 && held.first==changedId);
         if(explicitLift){gone.push_back(held.first);continue;}
-        if(++g_missingStreak[held.first]>=2)gone.push_back(held.first);
+        auto seen=g_lastSeen.find(held.first);
+        if(seen==g_lastSeen.end()){seen=g_lastSeen.emplace(held.first,nowNs).first;}
+        if(nowNs-seen->second>=80000000LL){
+            if(g_timeoutLiftLogs<16){
+                ++g_timeoutLiftLogs;
+                Emit("TOUCH_TIMEOUT_LIFT id=%d absent_ms=%.1f held=%d",held.first,
+                     (double)(nowNs-seen->second)/1e6,(int)g_activeTouches.size());
+            }
+            gone.push_back(held.first);
+        }
     }
     int removed=0,added=0;
     for(int id:gone){
@@ -4313,10 +4330,10 @@ static void ApplySnapshot(int action,int changedId,double changedX,double change
         if(held==g_activeTouches.end())continue;
         SubmitTouchLocked({1,id,held->second.x,held->second.y,source,entry},false);
         ++removed;
-        g_missingStreak.erase(id);
+        g_lastSeen.erase(id);
     }
     for(const auto &point:wanted){
-        g_missingStreak.erase(point.first);
+        g_lastSeen[point.first]=nowNs;
         if(g_activeTouches.find(point.first)!=g_activeTouches.end())continue;
         SubmitTouchLocked({0,point.first,point.second.x,point.second.y,source,entry},false);
         ++added;

@@ -30,13 +30,14 @@ git diff upstream/main..main -- . ':(exclude)patches' ':(exclude)docs'
 | --- | --- | --- |
 | `entry/src/main/module.json5` | 删掉 `ohos.permission.INTERCEPT_INPUT_EVENT`；`orientation` 改为 `landscape` | 该权限受 ACL 保护，用普通 DevEco 调试证书签的包**根本无法安装**（`9568289 install failed due to grant request permissions failed`）；横屏锁定则是为了让 surface 不因旋转重排 |
 | `AppScope/app.json5` | `bundleName` 保持 `com.rea.message.demo`；`versionCode` 提升到 `10000162` | 现有 AGC 调试证书/profile 是按老包名签发的，改名会导致装不上；versionCode 低于已装版本会被判为降级（`9568263`） |
-| `entry/src/main/ets/probe/ProbeAbility.ets` | 保存窗口引用；新增 `setPreferredOrientation(LANDSCAPE)`；`onForeground()` 每次回前台重新应用沉浸式/横屏/常亮 | 上游只在 `onWindowStageCreate` 应用一次，从后台回来系统栏会重新出现 |
+| `entry/src/main/ets/probe/ProbeAbility.ets` | 保存窗口引用；新增 `setPreferredOrientation(LANDSCAPE)` 与 `setImmersiveModeEnabledState(true)`；`onForeground()` 每次回前台重新应用沉浸式/横屏/常亮 | 上游只在 `onWindowStageCreate` 应用一次，从后台回来系统栏会重新出现；沉浸模式还能压住顶边下滑拉出控制中心（里面有截屏/录屏按钮，会在打歌时误触并让游戏失焦暂停） |
 | `entry/src/main/ets/pages/ProbePage.ets` | 助手的状态与动作、右上角把手与面板、`started` 改为 `@State`、`onBackPress` 先关面板 | 助手功能本身；`@State` 是让把手在引擎启动后能真正出现 |
+| `entry/src/main/cpp/jni_emu.cpp` | 把"快照里连续 2 帧看不到某根手指就注入 UP"改成**按时间容差 80ms**，并加 `TOUCH_TIMEOUT_LIFT` 日志 | 120Hz 下 2 帧只有 16.7ms，一次掉帧就能让长条上的手指被判定抬起、长条直接断；改成按时间判定后，平台偶尔漏一帧不会再中断手势（实测一局 0 次误抬） |
 | `.gitignore` | 忽略 `.sign/`、`.clangd`、`.clang-tidy` | `.sign/` 是 DevEco 26 的签名材料（含证书路径与加密密码），绝不能进仓库 |
 | `LICENSE` | 保留上游版权行，追加本仓库署名 | MIT 要求保留原声明 |
 | `README.md` | 增加「本仓库的附加内容」与「不提供预编译包」两节 | 说明范围，并解释为什么仓库不发布 HAP |
 
-**刻意没动的部分**：`entry/src/main/cpp/` 全部原生代码、`tools/`、`hvigor/`、`build.ps1`、`AppScope` 的图标资源 —— 这些是上游的工作。
+**刻意没动的部分**：`entry/src/main/cpp/` 里除 `jni_emu.cpp` 触摸容差那几行之外的原生代码、`tools/`、`hvigor/`、`build.ps1`、`AppScope` 的图标资源 —— 这些是上游的工作。
 
 ## 一个已知的能力缺口
 
